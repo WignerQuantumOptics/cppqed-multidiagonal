@@ -8,6 +8,7 @@
 
 #include <numeric>
 #include <sstream>
+#include <utility>
 
 using namespace cppqedutils;
 
@@ -20,23 +21,41 @@ MultiArray<double,RANK> iota(Extents<RANK> ext)
     std::vector<double> v(e); std::iota(v.begin(),v.end(),0.); return v; }};
 }
 
+/// A function as C++QED has them: a view of a state as its parameter, with the rank fixed
+double sumOverView(MultiArrayConstView<double,2> v)
+{
+  double res=0;
+  for (size_t j=0; j<v.extent(1); ++j) for (size_t i=0; i<v.extent(0); ++i) res+=v[i,j];
+  return res;
+}
+
+void negate(MultiArrayView<double,2> v)
+{
+  for (size_t j=0; j<v.extent(1); ++j) for (size_t i=0; i<v.extent(0); ++i) v[i,j]=-v[i,j];
+}
+
 } // anonymous
 
 
 TEST_CASE("stride convention: axis 0 is fastest (first-index-fastest storage)", "[multiarray]")
 {
   auto m = iota<2>({2,3});
-  CHECK((m.strides == Extents<2>{1,2}));
+  CHECK((stridesOf(m) == Extents<2>{1,2}));
+  CHECK((stridesOf(m.view()) == Extents<2>{1,2}));
   // flat = i0 + 2*i1
-  CHECK(m(0,0)==0.); CHECK(m(1,0)==1.); CHECK(m(0,1)==2.); CHECK(m(1,2)==5.);
+  CHECK(m[0,0]==0.); CHECK(m[1,0]==1.); CHECK(m[0,1]==2.); CHECK(m[1,2]==5.);
 }
 
 
 TEST_CASE("multi-index and variadic subscript agree", "[multiarray]")
 {
   auto m = iota<3>({2,3,4});
-  for (Extents<3> idx{}; idx[0]!=2; incrementMultiIndex(idx,m.extents))
-    CHECK(m(idx) == m(idx[0],idx[1],idx[2]));
+  const auto v = m.view();
+  for (Extents<3> idx{}; idx[0]!=2; incrementMultiIndex(idx,extentsOf(m))) {
+    CHECK(m[idx] == m[idx[0],idx[1],idx[2]]);
+    CHECK(v[idx] == m[idx]);                       // the view's own subscript, as std::mdspan defines it
+    CHECK(v[idx[0],idx[1],idx[2]] == m[idx]);
+  }
 }
 
 
@@ -44,27 +63,137 @@ TEST_CASE("multi-index and variadic subscript agree", "[multiarray]")
 TEST_CASE("out-of-bounds access throws in debug builds", "[multiarray]")
 {
   auto m = iota<2>({2,3});
-  CHECK_THROWS_AS(m(2,0), std::range_error);
-  CHECK_THROWS_AS(m(0,3), std::range_error);
+  CHECK_THROWS_AS((m[2,0]), std::range_error);
+  CHECK_THROWS_AS((m[0,3]), std::range_error);
+  CHECK_THROWS_AS((m[Extents<2>{2,0}]), std::range_error);
+  CHECK_THROWS_AS((std::as_const(m)[0,3]), std::range_error);
 }
 #endif
 
 
-TEST_CASE("Placeholder row/column slices view the parent data", "[multiarray][slicing]")
+TEST_CASE("shape of an owning array and of its view", "[multiarray][mdspan]")
+{
+  auto m = iota<3>({2,3,4});
+  CHECK((extentsOf(m) == Extents<3>{2,3,4}));
+  CHECK((extentsOf(m.view()) == Extents<3>{2,3,4}));
+  CHECK(m.size() == 24); CHECK(m.view().size() == 24);
+  CHECK(m.extent(1) == 3); CHECK(m.view().extent(1) == 3);
+  STATIC_REQUIRE(MultiArray<double,3>::rank() == 3);
+  STATIC_REQUIRE(MultiArrayView<double,3>::rank() == 3);
+}
+
+
+TEST_CASE("an owning array gives contiguous views, and converts to the strided views of its rank", "[multiarray][mdspan]")
+{
+  using MA = MultiArray<double,2>;
+
+  // view(): layout_left, of mutable elements only for a mutable array
+  STATIC_REQUIRE(std::same_as<decltype(std::declval<MA&>().view()), MultiArrayContiguousView<double,2>>);
+  STATIC_REQUIRE(std::same_as<decltype(std::declval<const MA&>().view()), MultiArrayContiguousView<const double,2>>);
+  STATIC_REQUIRE(std::same_as<decltype(std::declval<MA&>().constView()), MultiArrayContiguousView<const double,2>>);
+  STATIC_REQUIRE(std::same_as<MA::View::layout_type, mds::layout_left>);
+  STATIC_REQUIRE(MA::View::is_always_exhaustive());
+
+  // implicit conversions, const-correct
+  STATIC_REQUIRE( std::is_convertible_v<MA&, MultiArrayView<double,2>>);
+  STATIC_REQUIRE( std::is_convertible_v<MA&, MultiArrayConstView<double,2>>);
+  STATIC_REQUIRE( std::is_convertible_v<const MA&, MultiArrayConstView<double,2>>);
+  STATIC_REQUIRE(!std::is_convertible_v<const MA&, MultiArrayView<double,2>>);
+  STATIC_REQUIRE(!std::is_convertible_v<MA&, MultiArrayView<double,3>>);          // another rank
+
+  // the contiguous view converts to the strided one, not the other way round implicitly
+  STATIC_REQUIRE( std::is_convertible_v<MultiArrayContiguousView<double,2>, MultiArrayView<double,2>>);
+  STATIC_REQUIRE( std::is_convertible_v<MultiArrayContiguousView<double,2>, MultiArrayConstView<double,2>>);
+  STATIC_REQUIRE(!std::is_convertible_v<MultiArrayView<double,2>, MultiArrayContiguousView<double,2>>);
+  STATIC_REQUIRE(!std::is_convertible_v<MultiArrayConstView<double,2>, MultiArrayView<double,2>>);
+
+  auto m = iota<2>({2,3});
+  CHECK(sumOverView(m) == 15.);                    // owning array
+  CHECK(sumOverView(m.view()) == 15.);             // its contiguous view
+  CHECK(sumOverView(std::as_const(m)) == 15.);
+  negate(m);
+  CHECK(m[1,2] == -5.);
+  negate(m.view());
+  CHECK(m[1,2] == 5.);
+}
+
+
+TEST_CASE("views are passed by value, owning arrays are not", "[multiarray][mdspan]")
+{
+  STATIC_REQUIRE(passByValue_v<MultiArrayView<double,2>>);
+  STATIC_REQUIRE(passByValue_v<MultiArrayConstView<double,2>>);
+  STATIC_REQUIRE(passByValue_v<MultiArrayContiguousView<double,2>>);
+  STATIC_REQUIRE(!passByValue_v<MultiArray<double,2>>);
+
+  STATIC_REQUIRE(std::same_as<Reference<MultiArrayView<double,2>>, MultiArrayView<double,2>>);
+  STATIC_REQUIRE(std::same_as<ConstReference<MultiArrayView<double,2>>, MultiArrayConstView<double,2>>);
+  STATIC_REQUIRE(std::same_as<Reference<MultiArray<double,2>>, MultiArray<double,2>&>);
+  STATIC_REQUIRE(std::same_as<ConstReference<MultiArray<double,2>>, const MultiArray<double,2>&>);
+}
+
+
+TEST_CASE("submdspan row/column slices view the parent data", "[multiarray][slicing][mdspan]")
 {
   auto m = iota<2>({2,3});
-  MultiArrayView<double,2> v = m; // Placeholder slicing is reached through a view, not MultiArray directly
 
-  auto row = v(1, multiarray::_);
-  REQUIRE((row.extents == Extents<1>{3}));
-  for (size_t j=0; j<3; ++j) CHECK(row(j) == m(1,j));
+  auto row = mds::submdspan(m.view(), 1, mds::full_extent);
+  REQUIRE((extentsOf(row) == Extents<1>{3}));
+  CHECK(row.stride(0) == 2);
+  for (size_t j=0; j<3; ++j) CHECK(row[j] == m[1,j]);
 
-  auto col = v(multiarray::_, 2);
-  REQUIRE((col.extents == Extents<1>{2}));
-  for (size_t i=0; i<2; ++i) CHECK(col(i) == m(i,2));
+  auto col = mds::submdspan(m.view(), mds::full_extent, 2);
+  REQUIRE((extentsOf(col) == Extents<1>{2}));
+  CHECK(col.stride(0) == 1);
+  for (size_t i=0; i<2; ++i) CHECK(col[i] == m[i,2]);
 
-  row(0) = 42.;                                   // write-through
-  CHECK(m(1,0) == 42.);
+  row[0] = 42.;                                   // write-through
+  CHECK(m[1,0] == 42.);
+
+  // whatever layout a slice has, it converts to the strided view of its rank
+  MultiArrayView<double,1> r=row, c=col;
+  CHECK(r.data_handle() == &m[1,0]); CHECK(c.data_handle() == &m[0,2]);
+
+  // a slice of a const array is a view of immutable elements
+  auto crow = mds::submdspan(std::as_const(m).view(), 1, mds::full_extent);
+  STATIC_REQUIRE(std::is_const_v<decltype(crow)::element_type>);
+}
+
+
+TEST_CASE("submdspan slices at any rank, and slices of slices", "[multiarray][slicing][mdspan]")
+{
+  auto m = iota<4>({2,3,4,5});                    // strides {1,2,6,24}
+
+  // retained axes 0 and 2, at fixed indices on the dummy axes 1 and 3: a strided rank-2 view
+  MultiArrayView<double,2> s = mds::submdspan(m.view(), mds::full_extent, 2, mds::full_extent, 4);
+  REQUIRE((extentsOf(s) == Extents<2>{2,4}));
+  CHECK((stridesOf(s) == Extents<2>{1,6}));
+  for (size_t i=0; i<2; ++i) for (size_t k=0; k<4; ++k) CHECK(s[i,k] == m[i,2,k,4]);
+  CHECK(sumOverView(s) == [&] {double res=0; for (size_t i=0; i<2; ++i) for (size_t k=0; k<4; ++k) res+=m[i,2,k,4]; return res;} ());
+
+  // retained axes 1 and 3: strided along its own axis 0
+  MultiArrayConstView<double,2> t = mds::submdspan(m.view(), 1, mds::full_extent, 3, mds::full_extent);
+  CHECK((stridesOf(t) == Extents<2>{2,24}));
+  for (size_t j=0; j<3; ++j) for (size_t l=0; l<5; ++l) CHECK(t[j,l] == m[1,j,3,l]);
+
+  // a slice of a slice, and a sub-range of an axis
+  auto u = mds::submdspan(s, 1, std::pair{1uz,3uz});
+  REQUIRE((extentsOf(u) == Extents<1>{2}));
+  CHECK(u[0] == m[1,2,1,4]); CHECK(u[1] == m[1,2,2,4]);
+}
+
+
+TEST_CASE("stridedView: a view with given strides from a given first element", "[multiarray][mdspan]")
+{
+  std::vector<double> buffer(40); std::iota(buffer.begin(),buffer.end(),0.);
+  auto v = multiarray::stridedView(buffer.data()+3, Extents<2>{2,3}, Extents<2>{2,7});
+  STATIC_REQUIRE(std::same_as<decltype(v), MultiArrayView<double,2>>);
+  for (size_t i=0; i<2; ++i) for (size_t j=0; j<3; ++j) CHECK(v[i,j] == 3.+2.*double(i)+7.*double(j));
+  v[1,2] = -1.;
+  CHECK(buffer[3+2+14] == -1.);
+
+  auto cv = multiarray::stridedView(std::as_const(buffer).data(), Extents<1>{4}, Extents<1>{10});
+  STATIC_REQUIRE(std::same_as<decltype(cv), MultiArrayConstView<double,1>>);
+  CHECK(cv[3] == 30.);
 }
 
 
@@ -72,10 +201,13 @@ TEST_CASE("move preserves buffer address and view validity", "[multiarray]")
 {
   auto m = iota<2>({2,3});
   const double* buf = m.dataStorage().data();
+  const auto v = m.view();
   MultiArray<double,2> m2{std::move(m)};
   CHECK(m2.dataStorage().data() == buf);
-  CHECK(m2.dataView.data() == buf);               // documented invariant: span re-seated/valid after move
-  CHECK(m2(1,2) == 5.);
+  CHECK(m2.view().data_handle() == buf);
+  CHECK(v.data_handle() == buf);                  // std::vector's move keeps the buffer, so the earlier view stays valid
+  CHECK(v[1,2] == 5.);
+  CHECK(m2[1,2] == 5.);
 }
 
 
@@ -84,8 +216,8 @@ TEST_CASE("copy is deep; assignTo copies source into *this; isEqual", "[multiarr
   auto m = iota<2>({2,3});
   auto c = copy(m);
   CHECK(isEqual(c.constView(), m.constView()));
-  c(0,0) = -1.;
-  CHECK(m(0,0) == 0.);
+  c[0,0] = -1.;
+  CHECK(m[0,0] == 0.);
 
   MultiArray<double,2> d{{2,3}};
   d.assignTo(m.constView());
@@ -93,13 +225,27 @@ TEST_CASE("copy is deep; assignTo copies source into *this; isEqual", "[multiarr
 }
 
 
+TEST_CASE("assignTo and isEqual take views of any layout", "[multiarray][mdspan]")
+{
+  auto m = iota<3>({2,3,4});
+  MultiArrayConstView<double,2> slice = mds::submdspan(m.view(), mds::full_extent, 1, mds::full_extent);  // strides {1,6}
+
+  MultiArray<double,2> d{{2,4}};
+  d.assignTo(slice);
+  for (size_t i=0; i<2; ++i) for (size_t k=0; k<4; ++k) CHECK(d[i,k] == m[i,1,k]);
+  CHECK(isEqual(d.view(), slice));                // contiguous against strided
+  d[1,3] = -1.;
+  CHECK_FALSE(isEqual(slice, d.constView()));
+}
+
+
 TEST_CASE("isEqual detects a single differing element; extent mismatch throws in debug — #4", "[multiarray]")
 {
   auto m = iota<2>({2,3});
   auto c = copy(m);
-  c(1,2) = -1.;                                    // last element in storage order
+  c[1,2] = -1.;                                    // last element in storage order
   CHECK_FALSE(isEqual(c.constView(), m.constView()));
-  c(1,2) = m(1,2); c(0,0) = -1.;                   // first element
+  c[1,2] = m[1,2]; c[0,0] = -1.;                   // first element
   CHECK_FALSE(isEqual(c.constView(), m.constView()));
 #ifndef NDEBUG
   auto t = iota<2>({3,2});                         // same size, transposed shape
@@ -119,7 +265,7 @@ TEST_CASE("JSON round trip (double)", "[multiarray][json]")
 {
   auto src = iota<2>({2,3});
   auto dst = json::value_to<MultiArray<double,2>>(json::value_from(src));
-  CHECK((dst.extents == src.extents));
+  CHECK((extentsOf(dst) == extentsOf(src)));
   CHECK(dst.dataStorage() == src.dataStorage());
 }
 
@@ -131,32 +277,35 @@ TEST_CASE("Boost.Serialization round trip restores extents and data", "[multiarr
   { boost::archive::binary_oarchive oa{ss}; oa << src; }
   MultiArray<double,2> dst{{1,1}};
   { boost::archive::binary_iarchive ia{ss}; ia >> dst; }
-  CHECK((dst.extents == src.extents));
-  CHECK(dst.dataStorage() == src.dataStorage());  // deliberately bypasses dataView (see next test)
+  CHECK((extentsOf(dst) == extentsOf(src)));
+  CHECK(dst.dataStorage() == src.dataStorage());
 }
 
 
-TEST_CASE("Boost.Serialization round trip restores strides and offset — #4", "[multiarray][serialization]")
+TEST_CASE("Boost.Serialization round trip into an array of another shape restores the strides — #4", "[multiarray][serialization]")
 {
   auto src = iota<3>({2,3,4});
   std::stringstream ss{std::ios::in|std::ios::out|std::ios::binary};
   { boost::archive::binary_oarchive oa{ss}; oa << src; }
   MultiArray<double,3> dst{{4,1,1}};               // strides {1,4,4} before loading
-  dst.offset = 5;                                  // poison: load() must reset it
   { boost::archive::binary_iarchive ia{ss}; ia >> dst; }
-  CHECK((dst.strides == src.strides));
-  CHECK((dst.strides == Extents<3>{1,2,6}));
-  CHECK(dst.offset == 0);
-  CHECK(isEqual(dst.constView(), src.constView()));   // element access through strides and offset
+  CHECK((stridesOf(dst) == stridesOf(src)));
+  CHECK((stridesOf(dst.view()) == Extents<3>{1,2,6}));
+  CHECK(isEqual(dst.constView(), src.constView()));   // element access through the loaded extents
 }
 
 
-TEST_CASE("load() re-seats the inherited dataView span — finding F3", "[multiarray][serialization][contract]")
+TEST_CASE("a view taken after load() sees the loaded storage — finding F3", "[multiarray][serialization][contract]")
 {
   auto src = iota<1>({4});
   std::stringstream ss{std::ios::in|std::ios::out|std::ios::binary};
   { boost::archive::binary_oarchive oa{ss}; oa << src; }
   MultiArray<double,1> dst{{1}};
   { boost::archive::binary_iarchive ia{ss}; ia >> dst; }
-  CHECK(dst.dataView.data() == dst.dataStorage().data());
+  CHECK(dst.view().data_handle() == dst.dataStorage().data());
+  CHECK(dst.view().size() == 4);
+  CHECK(dst.view()[3] == 3.);
+  MultiArrayConstView<double,1> strided = dst;       // through the conversion, too
+  CHECK(strided.data_handle() == dst.dataStorage().data());
+  CHECK(strided[3] == 3.);
 }

@@ -265,7 +265,7 @@ void applicationBench(bool smoke)
     validate("apply1",N,CVector(vectorize(dpsidt)),y);
 
     emit("apply1","multidiagonal",N,offsets.size(),
-         medianPerOpNs([&]{ md(0.,psi,dpsidt); doNotOptimize(dpsidt.dataView.data()); },target,reps));
+         medianPerOpNs([&]{ md(0.,psi,dpsidt); doNotOptimize(dpsidt.dataStorage().data()); },target,reps));
     emit("apply1","eigen_sparse",N,offsets.size(),
          medianPerOpNs([&]{ y.noalias() += S*x; doNotOptimize(y.data()); },target,reps));
 
@@ -368,7 +368,7 @@ void jaynesCummingsBench(bool smoke)
       validate(name,N,CVector(vectorize(dpsidt)),y);
 
       emit(name,"multidiagonal",N,jc.diagonals.size(),
-           medianPerOpNs([&]{ jc(0.,psi,dpsidt); doNotOptimize(dpsidt.dataView.data()); },target,reps));
+           medianPerOpNs([&]{ jc(0.,psi,dpsidt); doNotOptimize(dpsidt.dataStorage().data()); },target,reps));
       emit(name,"eigen_sparse",N,jc.diagonals.size(),
            medianPerOpNs([&]{ y.noalias() += S*x; doNotOptimize(y.data()); },target,reps));
     }
@@ -524,14 +524,14 @@ void pictureBench(bool smoke)
       auto f = scalarFreqs.cbegin(); auto p = phased.diagonals.begin();
       for (const auto& kv : alpha.diagonals) {
         const dcomp c = std::exp((f++)->second*t);              // ONE exp per diagonal
-        std::ranges::transform(kv.second.dataView,(p++)->second.dataStorage().begin(),[c](dcomp v) {return c*v;});
+        std::ranges::transform(kv.second.dataStorage(),(p++)->second.dataStorage().begin(),[c](dcomp v) {return c*v;});
       }
       phased(0.,psi,ym);
     };
     auto mdTabFreq = [&](double t) {
       auto f = tabFreqs.diagonals.cbegin(); auto p = phased.diagonals.begin();
       for (const auto& kv : alpha.diagonals)
-        std::ranges::transform(kv.second.dataView,(f++)->second.dataView,(p++)->second.dataStorage().begin(),
+        std::ranges::transform(kv.second.dataStorage(),(f++)->second.dataStorage(),(p++)->second.dataStorage().begin(),
                                [t](dcomp v, dcomp w) {return v*std::exp(w*t);});   // one exp per element
       phased(0.,psi,ym);
     };
@@ -540,15 +540,15 @@ void pictureBench(bool smoke)
       auto fIt = scalarFreqs.cbegin();
       for (auto& kv : alpha.diagonals) {
         const dcomp c = std::exp(fIt->second*t); ++fIt;      // ONE exp per diagonal
-        axpyDiagonal(kv.first[0], kv.second.dataView.data(),
+        axpyDiagonal(kv.first[0], kv.second.dataStorage().data(),
                      N-size_t(std::abs(kv.first[0])), c, xp, y.data());
       }
     };
     auto handTabFreq = [&](double t) {
       auto fIt = tabFreqs.diagonals.begin();
       for (auto& kv : alpha.diagonals) {
-        const dcomp* v = kv.second.dataView.data();
-        const dcomp* f = fIt->second.dataView.data(); ++fIt;
+        const dcomp* v = kv.second.dataStorage().data();
+        const dcomp* f = fIt->second.dataStorage().data(); ++fIt;
         const dcomp* xs = xp + std::max(kv.first[0],ptrdiff_t{0});
         dcomp* ys = y.data() + std::max(-kv.first[0],ptrdiff_t{0});
         for (size_t k=0, len=N-size_t(std::abs(kv.first[0])); k<len; ++k)
@@ -607,7 +607,7 @@ void pictureBench(bool smoke)
     auto time = [&](const char* impl, auto& eval) {
       double t=tVal;
       emit("picture1",impl,N,offsets.size(),
-           medianPerOpNs([&]{ eval(t); t+=dt; doNotOptimize(y.data()); doNotOptimize(ym.dataView.data()); },target,reps));
+           medianPerOpNs([&]{ eval(t); t+=dt; doNotOptimize(y.data()); doNotOptimize(ym.dataStorage().data()); },target,reps));
     };
     time("multidiagonal_static",    mdStatic);
     time("multidiagonal_scalarfreq",mdScalarFreq);
@@ -657,14 +657,14 @@ void slicesBench(bool smoke)
       std::mt19937 gen{24680u}; std::uniform_real_distribution<double> d{-1.,1.};
       std::vector<dcomp> v(e); for (auto& x : v) x={d(gen),d(gen)}; return v; }};
     MultiArray<dcomp,3> dpsidt{{n,n,n},multiarray::zeroInit<dcomp>};
-    const std::span<const dcomp> xs=psi.dataView; const std::span<dcomp> ys{dpsidt.dataStorage()};
+    const std::span<const dcomp> xs{psi.dataStorage()}; const std::span<dcomp> ys{dpsidt.dataStorage()};
 
     for (size_t axis : {0uz,2uz}) {
       const size_t s = axis==0 ? 1 : n*n;
       const auto offset = [&](size_t b) {return axis==0 ? b*n : b;};   // slice b in memory order: first dummy axis fastest
 
       const auto library = [&](const MultiDiagonal<1>& A) { for (size_t b=0; b<n*n; ++b)
-        A(0.,MultiArrayView<const dcomp,1>{{n},{s},offset(b),xs},MultiArrayView<dcomp,1>{{n},{s},offset(b),ys}); };
+        A.applyToSlice(multiarray::stridedView(xs.data()+offset(b),Extents<1>{n},Extents<1>{s}),multiarray::stridedView(ys.data()+offset(b),Extents<1>{n},Extents<1>{s}),xs.size()); };
       const auto termCSR = [&](const RowSparse& T) { for (size_t b=0; b<n*n; ++b) {
         DMap yv(ys.data()+offset(b),Eigen::Index(n),Eigen::InnerStride<>(Eigen::Index(s)));
         yv.noalias() += T*SMap(xs.data()+offset(b),Eigen::Index(n),Eigen::InnerStride<>(Eigen::Index(s))); } };
@@ -673,7 +673,7 @@ void slicesBench(bool smoke)
         auto p = phased.diagonals.begin();
         for (const auto& kv : alpha.diagonals) {
           const dcomp c = std::exp(dcomp(0.,-omega*double(kv.first[0])*t));
-          std::ranges::transform(kv.second.dataView,(p++)->second.dataStorage().begin(),[c](dcomp v) {return c*v;});
+          std::ranges::transform(kv.second.dataStorage(),(p++)->second.dataStorage().begin(),[c](dcomp v) {return c*v;});
         }
         library(phased);
       };
@@ -683,7 +683,7 @@ void slicesBench(bool smoke)
           const double o=double(kv.first[0]), r0=double(std::max(-kv.first[0],ptrdiff_t{0}));
           dcomp f = std::exp(dcomp(0.,-omega*o*(2*r0+o)*t)); const dcomp ratio = std::exp(dcomp(0.,-2*omega*o*t));
           auto& dst = (p++)->second.dataStorage();
-          for (size_t k=0; k<dst.size(); ++k) { dst[k]=kv.second.dataView[k]*f; f*=ratio; }
+          for (size_t k=0; k<dst.size(); ++k) { dst[k]=kv.second.dataStorage()[k]*f; f*=ratio; }
         }
         library(phased);
       };

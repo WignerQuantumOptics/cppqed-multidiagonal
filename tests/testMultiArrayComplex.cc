@@ -3,6 +3,8 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <utility>
+
 using namespace cppqedutils;
 
 
@@ -53,11 +55,11 @@ TEST_CASE("directProduct: values, layout, custom combiner", "[complex]")
   auto m1 = carray({1.+0i, 2.+0i});
   auto m2 = carray({1i, 2i, 3i});
   auto p  = directProduct(m1, m2);
-  REQUIRE((p.extents == Extents<2>{2,3}));
-  for (size_t i=0;i<2;++i) for (size_t j=0;j<3;++j) CHECK(p(i,j) == m1(i)*m2(j));
+  REQUIRE((extentsOf(p) == Extents<2>{2,3}));
+  for (size_t i=0;i<2;++i) for (size_t j=0;j<3;++j) CHECK(p[i,j] == m1[i]*m2[j]);
 
   auto d = directProduct(m1, m1, [] (dcomp a, dcomp b) {return a*conj(b);});
-  CHECK(d(0,1) == m1(0)*conj(m1(1)));
+  CHECK(d[0,1] == m1[0]*conj(m1[1]));
 }
 
 
@@ -66,10 +68,10 @@ TEST_CASE("directProduct applies the custom combiner to complex input — #4", "
   auto m1 = carray({1.+1i, 2.-1i});
   auto m2 = carray({1i, 3.+2i, -1.-1i});
   auto d  = directProduct(m1, m2, [] (dcomp a, dcomp b) {return a*conj(b);});
-  REQUIRE((d.extents == Extents<2>{2,3}));
+  REQUIRE((extentsOf(d) == Extents<2>{2,3}));
   for (size_t i=0;i<2;++i) for (size_t j=0;j<3;++j) {
-    CHECK(d(i,j) == m1(i)*conj(m2(j)));
-    CHECK(d(i,j) != m1(i)*m2(j));                 // the input is genuinely complex
+    CHECK(d[i,j] == m1[i]*conj(m2[j]));
+    CHECK(d[i,j] != m1[i]*m2[j]);                 // the input is genuinely complex
   }
 }
 
@@ -78,7 +80,7 @@ TEST_CASE("in-place conj and Frobenius norm", "[complex]")
 {
   auto m = carray({1.+2i, -3i});
   conj(m);
-  CHECK(m(0) == 1.-2i); CHECK(m(1) == 3i);
+  CHECK(m[0] == 1.-2i); CHECK(m[1] == 3i);
 
   auto n = carray({3.+0i, 4i});
   CHECK(frobeniusNormSqr(n) == 25.);
@@ -91,20 +93,20 @@ TEST_CASE("in-place conj and Frobenius norm", "[complex]")
 TEST_CASE("vectorize and matricize are no-copy Eigen maps", "[complex][eigen]")
 {
   MultiArray<dcomp,2> m{{3,3}, multiarray::zeroInit<dcomp>};
-  for (size_t i=0;i<3;++i) for (size_t j=0;j<3;++j) m(i,j)=dcomp(double(i),double(j));
+  for (size_t i=0;i<3;++i) for (size_t j=0;j<3;++j) m[i,j]=dcomp(double(i),double(j));
 
   auto vec = vectorize(m);
   CHECK(vec.data() == m.dataStorage().data());
   vec(0) = 42.;
-  CHECK(m(0,0) == dcomp(42.,0.));
+  CHECK(m[0,0] == dcomp(42.,0.));
 
   auto mat = matricize(m);
   CHECK(mat.data() == m.dataStorage().data());
-  for (size_t i=0;i<3;++i) for (size_t j=0;j<3;++j) CHECK(mat(i,j) == m(i,j));
+  for (size_t i=0;i<3;++i) for (size_t j=0;j<3;++j) CHECK(mat(i,j) == m[i,j]);
 
   // rank-4 {2,3,2,3} viewed as a 6×6 matrix: r = i0 + 2 i1, c = j0 + 2 j1
   MultiArray<dcomp,4> m4{{2,3,2,3}, multiarray::zeroInit<dcomp>};
-  m4(1,2,0,1) = 7.;
+  m4[1,2,0,1] = 7.;
   auto M = matricize(m4);
   CHECK(M(1+2*2, 0+2*1) == dcomp(7.));
 }
@@ -113,7 +115,7 @@ TEST_CASE("vectorize and matricize are no-copy Eigen maps", "[complex][eigen]")
 TEST_CASE("const vectorize and matricize compile and map read-only — #3", "[complex][eigen][contract]")
 {
   MultiArray<dcomp,2> m{{2,2}, multiarray::zeroInit<dcomp>};
-  m(0,0)=1.; m(1,0)=2i; m(0,1)=3.; m(1,1)=4i;
+  m[0,0]=1.; m[1,0]=2i; m[0,1]=3.; m[1,1]=4i;
   const auto& cm = m;
 
   auto vec = vectorize(cm);
@@ -140,32 +142,32 @@ TEST_CASE("halveExtents", "[complex]")
 TEST_CASE("hermitianConjugateSelf: off-diagonal part", "[complex]")
 {
   MultiArray<dcomp,2> m{{3,3}, multiarray::zeroInit<dcomp>};
-  for (size_t i=0;i<3;++i) for (size_t j=0;j<3;++j) m(i,j)=dcomp(1.+i, double(j));
+  for (size_t i=0;i<3;++i) for (size_t j=0;j<3;++j) m[i,j]=dcomp(1.+i, double(j));
   auto h = copy(m);
   hermitianConjugateSelf(h.mutableView());
-  for (size_t i=0;i<3;++i) for (size_t j=0;j<3;++j) if (i!=j) CHECK(h(i,j) == conj(m(j,i)));
+  for (size_t i=0;i<3;++i) for (size_t j=0;j<3;++j) if (i!=j) CHECK(h[i,j] == conj(m[j,i]));
 }
 
 
 TEST_CASE("hermitianConjugateSelf conjugates the diagonal — finding F4", "[complex][contract]")
 {
   MultiArray<dcomp,2> m{{2,2}, multiarray::zeroInit<dcomp>};
-  m(0,0)=1.+2i; m(1,1)=-3i; m(0,1)=1.; m(1,0)=2i;
+  m[0,0]=1.+2i; m[1,1]=-3i; m[0,1]=1.; m[1,0]=2i;
   hermitianConjugateSelf(m.mutableView());
-  CHECK(m(0,0) == 1.-2i);
-  CHECK(m(1,1) == 3i);
+  CHECK(m[0,0] == 1.-2i);
+  CHECK(m[1,1] == 3i);
 }
 
 
 TEST_CASE("twoTimesRealPartOfSelf: off-diagonal part is M+M† and Hermitian", "[complex]")
 {
   MultiArray<dcomp,2> m{{3,3}, multiarray::zeroInit<dcomp>};
-  for (size_t i=0;i<3;++i) for (size_t j=0;j<3;++j) m(i,j)=dcomp(1.+2.*i+j, 1.-double(j)+i);
+  for (size_t i=0;i<3;++i) for (size_t j=0;j<3;++j) m[i,j]=dcomp(1.+2.*i+j, 1.-double(j)+i);
   auto r = copy(m);
   twoTimesRealPartOfSelf(r.mutableView());
   for (size_t i=0;i<3;++i) for (size_t j=i+1;j<3;++j) {
-    CHECK(r(i,j) == m(i,j)+conj(m(j,i)));
-    CHECK(r(j,i) == conj(r(i,j)));
+    CHECK(r[i,j] == m[i,j]+conj(m[j,i]));
+    CHECK(r[j,i] == conj(r[i,j]));
   }
 }
 
@@ -173,11 +175,11 @@ TEST_CASE("twoTimesRealPartOfSelf: off-diagonal part is M+M† and Hermitian", "
 TEST_CASE("twoTimesRealPartOfSelf: diagonal equals 2·Re — finding F5", "[complex][contract]")
 {
   MultiArray<dcomp,2> m{{2,2}, multiarray::zeroInit<dcomp>};
-  m(0,0)=3.+1i; m(1,1)=-2.+4i;
-  auto expected0 = 2.*real(m(0,0)), expected1 = 2.*real(m(1,1));
+  m[0,0]=3.+1i; m[1,1]=-2.+4i;
+  auto expected0 = 2.*real(m[0,0]), expected1 = 2.*real(m[1,1]);
   twoTimesRealPartOfSelf(m.mutableView());
-  CHECK(m(0,0) == dcomp(expected0));
-  CHECK(m(1,1) == dcomp(expected1));
+  CHECK(m[0,0] == dcomp(expected0));
+  CHECK(m[1,1] == dcomp(expected1));
 }
 
 
@@ -185,12 +187,35 @@ TEST_CASE("twoTimesRealPartOfSelf: diagonal equals 2·Re — finding F5", "[comp
 TEST_CASE("hermitianConjugateSelf and twoTimesRealPartOfSelf reject a sub-block view in debug builds — #8", "[complex][contract]")
 {
   MultiArray<dcomp,2> m{{3,3}, multiarray::zeroInit<dcomp>};
-  MultiArrayView<dcomp,2> block{{2,2}, m.strides, 1+3*1, m.dataStorage()};   // rows and columns 1..2
+  auto block = mds::submdspan(m.view(), std::pair{1uz,3uz}, std::pair{1uz,3uz});   // rows and columns 1..2
+  REQUIRE((extentsOf(block) == Extents<2>{2,2}));
+  REQUIRE((stridesOf(block) == Extents<2>{1,3}));
   CHECK_THROWS_AS(hermitianConjugateSelf(block), std::invalid_argument);
   CHECK_THROWS_AS(twoTimesRealPartOfSelf(block), std::invalid_argument);
+  MultiArrayView<dcomp,2> strided = block;         // the same block as the general strided view
+  CHECK_THROWS_AS(hermitianConjugateSelf(strided), std::invalid_argument);
   CHECK_NOTHROW(hermitianConjugateSelf(m.mutableView()));
 }
 #endif
+
+
+TEST_CASE("hermitianConjugateSelf and twoTimesRealPartOfSelf take a contiguous block of a larger array", "[complex][mdspan]")
+{
+  // a view doesn't know its storage, and needn't cover it: the matrix at a fixed last index of a rank-3 array is contiguous
+  MultiArray<dcomp,3> m{{2,2,3}, multiarray::zeroInit<dcomp>};
+  for (size_t k=0;k<3;++k) for (size_t i=0;i<2;++i) for (size_t j=0;j<2;++j) m[i,j,k]=dcomp(1.+double(i)+10.*double(k), 2.+double(j));
+  const auto before = copy(m);
+
+  MultiArrayView<dcomp,2> block = mds::submdspan(m.view(), mds::full_extent, mds::full_extent, 1);   // strides {1,2}
+  hermitianConjugateSelf(block);
+  for (size_t i=0;i<2;++i) for (size_t j=0;j<2;++j) {
+    CHECK(m[i,j,1] == conj(before[j,i,1]));
+    CHECK(m[i,j,0] == before[i,j,0]); CHECK(m[i,j,2] == before[i,j,2]);   // the neighbouring blocks are untouched
+  }
+
+  twoTimesRealPartOfSelf(block);
+  for (size_t i=0;i<2;++i) for (size_t j=0;j<2;++j) CHECK(m[i,j,1] == conj(before[j,i,1])+before[i,j,1]);
+}
 
 
 TEST_CASE("JSON round trip for dcomp and complex arrays — finding F7 if this file fails to COMPILE", "[complex][json]")

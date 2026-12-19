@@ -1,6 +1,7 @@
 // Copyright András Vukics 2022–2026. Distributed under the Boost Software License, Version 1.0. (See accompanying file LICENSE.txt)
 #pragma once
 
+#include "Mdspan.h"
 #include "Traits.h"
 
 #include <boost/serialization/array.hpp>
@@ -8,9 +9,11 @@
 
 #include <array>
 #include <concepts>
-#include <span>
-#include <stdexcept>
 #include <ranges>
+#include <stdexcept>
+#include <string>
+#include <tuple>
+#include <type_traits>
 #include <vector>
 
 
@@ -42,6 +45,9 @@ constexpr auto concatenate(const std::array<Type, sizes>&... arrays)
 
 
 /// @brief Compile-time–fixed shape and stride descriptor for a rank-`RANK` array. Should be passed by value, but can be `std::move`d in class constructors.
+///
+/// This is the type in which the library and C++QED do arithmetic on dimensions. An `mdspan` holds its extents as an
+/// `mds::extents` instead, which `extentsOf` turns into this type.
 template <size_t RANK>
 using Extents=std::array<size_t,RANK>;
 
@@ -79,108 +85,33 @@ auto& incrementMultiIndex(Extents<RANK>& idx, Extents<RANK> extents)
 inline auto& incrementMultiIndex(Extents<0>& idx, Extents<0>) {return idx;}
 
 
-namespace multiarray {
-
-/// @brief Sentinel type for rank-2 slice notation: `mav(i, _)` returns the i-th row as a rank-1 view.
-/// @todo Generalize `operator()` slicing beyond `RANK==2`.
-inline constexpr struct Placeholder {} _{};
-
-} // multiarray
-
-
-/// @brief A non-owning, strided view over a contiguous buffer. Should be passed by value.
+/// @brief A non-owning, strided view of a rank-`RANK` array: an `mdspan` with dynamic extents and `layout_stride`.
+/// Should be passed by value.
 /**
- * Follows pointer-like (reference) semantics regarding constness: a `const MultiArrayView<T,R>`
- * still allows mutation of the underlying data, just as a `T* const` does.
- * All four combinations of `(const) MultiArrayView<(const) T, RANK>` are usable.
+ * This is the type that functions taking a view of a state have as their parameter. Any strided `mdspan` of the same
+ * rank and element type converts to it implicitly: the contiguous view of an owning `MultiArray`
+ * (`MultiArrayContiguousView`), and what `mds::submdspan` gives for a slice. The standard's interface applies:
  *
- * The flat storage index for multi-index \f$(i_0,\ldots,i_{R-1})\f$ is
- * \f[ \text{offset} + \sum_{\iota=0}^{R-1} s_\iota\, i_\iota \f]
- * where \f$s\f$ are the strides and \f$\text{offset}\f$ accumulates from prior slicing.
+ * - `v[i,j]` and `v[idx]` (an `Extents<RANK>`) give the element; `v.extent(r)`, `v.stride(r)`, `v.size()`;
+ * - `v.data_handle()` points to the element of all-zero indices, so the element of multi-index
+ *   \f$(i_0,\ldots,i_{R-1})\f$ is at \f[ \text{data\_handle} + \sum_{\iota=0}^{R-1} s_\iota\, i_\iota \f]
+ *   with \f$s\f$ the strides;
+ * - slices come from `mds::submdspan(v, slices...)`, with an index, `mds::full_extent`, or a pair of indices per axis.
  *
- * @todo Alternative design: `MultiArrayBase<StorageType>` parameterized on storage,
- * unifying view and owning cases without inheritance.
+ * It follows pointer-like (reference) semantics regarding constness: a `const MultiArrayView<T,R>` still allows mutation
+ * of the underlying data, just as a `T* const` does. A view of immutable elements is `MultiArrayView<const T,R>`.
+ *
+ * A view does not know the storage it was taken from: there is no offset, and no span of the whole array.
+ *
+ * @note `v[i,j]` is not bounds-checked by the library: its indices must be in range, and what happens otherwise is up to
+ * the `mdspan` implementation (a hardened standard library traps). An owning `MultiArray` checks in Debug builds.
+ *
+ * @note In a function template, `RANK` cannot be deduced from an argument of this type (`mds::dextents` is not a
+ * deducible alias). Function templates over views of any rank therefore take a `multi_array_view`, or
+ * `mds::mdspan<T,E,L>` with all parameters deduced; and an owning `MultiArray` is passed to them as `ma.view()`.
  */
 template <typename T, size_t RANK>
-class MultiArrayView
-{
-public:
-  MultiArrayView(const MultiArrayView&) = default; MultiArrayView(MultiArrayView&&) = default; MultiArrayView() = default;
-  MultiArrayView& operator=(const MultiArrayView&) = default; MultiArrayView& operator=(MultiArrayView&&) = default;
-  
-  /// @brief Constructs a view with explicit extents, strides, offset, and data span. The offset accumulates from prior slicing operations.
-  MultiArrayView(Extents<RANK> extents, Extents<RANK> strides, size_t offset, auto&&... dataView)
-    : extents{extents}, strides{strides}, offset{offset}, dataView{FWD(dataView)...} {}
-
-  /// @brief Implicit conversion to a const view (`MultiArrayView<const T, RANK>`).
-  operator MultiArrayView<const T, RANK>() const requires ( !std::is_const_v<T> ) {return {extents,strides,offset,dataView}; }
-
-  /// @brief Bounds-check all indices against `extents`. Active only in debug builds (`NDEBUG` not defined).
-  void checkBounds(std::convertible_to<size_t> auto ... i) const
-  {
-#ifndef   NDEBUG
-    auto e=extents.begin();
-    (... , [&] {
-      if (auto eComp=e++; static_cast<size_t>(i) >= *eComp)
-        throw std::range_error("Index position: "+std::to_string(eComp-extents.begin())+", index value: "+std::to_string(i)+", extent: "+std::to_string(*eComp));
-    } () );
-#else
-    (... , (void)i); // silence unused warning
-#endif // NDEBUG
-  }
-
-  /// @brief Subscript by `Extents<RANK>` multi-index. Always `const` — does not modify the view, only potentially the underlying data.
-  /** 
-   * The flat index is \f[ o + \sum_{\iota=0}^{R-1} s_\iota\, i_\iota \f]
-   * computed via `fold_left` over `zip(idx, strides)`.
-   */
-  T& operator() (Extents<RANK> idx) const
-  {
-    std::apply([this] (auto ... args) { this->checkBounds(args ...); },idx);
-
-    return dataView[std::ranges::fold_left( std::views::zip(idx,strides), offset,
-                                            [&] (auto init, auto ids) {return init+get<0>(ids)*get<1>(ids);} ) ];
-  }
-  
-  /// @brief Subscript by individual indices, one per rank. Requires `sizeof...(i) == RANK`.
-  T& operator() (std::convertible_to<size_t> auto ... i) const requires (sizeof...(i)==RANK)
-  {
-    checkBounds(i...);
-    size_t idx=0;
-    auto s=strides.begin();
-    return dataView[ offset + ( ... , [&] { return idx+=(*s++)*i;} () ) ];
-  }
-  
-  /// @brief Rank-1 specialization: single-index subscript.
-  T& operator() (std::convertible_to<size_t> auto i) const requires (RANK==1) {checkBounds(i); return dataView[offset+strides[0]*i];}
-
-  /// @brief Rank-2 specialization: two-index subscript.
-  T& operator() (std::convertible_to<size_t> auto i, std::convertible_to<size_t> auto j) const requires (RANK==2) {
-    checkBounds(i,j); return dataView[offset+strides[0]*i+strides[1]*j];
-  }
-
-  /// @brief Rank-2 row slice: `mav(i, _)` returns a rank-1 view of row `i`. @todo Generalize to arbitrary RANK.
-  auto operator() (std::convertible_to<size_t> auto i, multiarray::Placeholder) const requires (RANK==2) {
-    return MultiArrayView<T,1>{ {extents[1]}, {strides[1]}, offset+i*strides[0], dataView};
-  }
-
-  /// @brief Rank-2 column slice: `mav(_, j)` returns a rank-1 view of column `j`. @todo Generalize to arbitrary RANK.
-  auto operator() (multiarray::Placeholder, std::convertible_to<size_t> auto j) const requires (RANK==2) {
-    return MultiArrayView<T,1>{ {extents[0]}, {strides[0]}, offset+j*strides[1], dataView};
-  }
-
-  Extents<RANK> extents, strides;
-
-  size_t offset;
-  
-  std::span<T> dataView;
-  
-};
-
-
-/// @brief `MultiArrayView` is cheap to copy and should always be passed by value.
-template <typename T, size_t RANK>
-constexpr auto passByValue_v<MultiArrayView<T,RANK>> = true;
+using MultiArrayView = mds::mdspan<T, mds::dextents<size_t,RANK>, mds::layout_stride>;
 
 
 /// @brief Convenience alias: a view over immutable elements.
@@ -188,20 +119,81 @@ template <typename T, size_t RANK> requires ( !std::is_const_v<T> )
 using MultiArrayConstView = MultiArrayView<const T, RANK>;
 
 
-// MultiArrayView is itself a reference — passing it by value is equivalent to passing by reference.
-template <typename T, size_t RANK> requires ( !std::is_const_v<T> )
-struct ReferenceMF<MultiArrayView<T,RANK>> : std::type_identity<MultiArrayView<T,RANK>> {};
-
-template <typename T, size_t RANK> requires ( !std::is_const_v<T> )
-struct ConstReferenceMF<MultiArrayView<T,RANK>> : std::type_identity<MultiArrayConstView<T,RANK>> {};
+/// @brief The view of a whole array in its storage order, first index fastest (`layout_left`): what an owning
+/// `MultiArray` gives as its `view()`. Known at compile time to be contiguous. Converts to `MultiArrayView`.
+template <typename T, size_t RANK>
+using MultiArrayContiguousView = mds::mdspan<T, mds::dextents<size_t,RANK>, mds::layout_left>;
 
 
-/// @brief Debug-mode extent check between two views. Throws `std::runtime_error` on mismatch.
-template <typename T1, typename T2, size_t RANK>
-void checkExtents(MultiArrayConstView<T1,RANK> m1, MultiArrayConstView<T2,RANK> m2, std::string message)
+namespace multiarray {
+
+template <typename> inline constexpr bool isMdspan = false;
+
+template <typename T, typename E, typename L, typename A>
+inline constexpr bool isMdspan<mds::mdspan<T,E,L,A>> = true;
+
+} // multiarray
+
+
+/// @brief Any `mdspan`: of any rank, layout, and element type.
+template <typename V> concept multi_array_view = multiarray::isMdspan<V>;
+
+
+/// @brief `mdspan`s are cheap to copy and should always be passed by value.
+template <typename T, typename E, typename L, typename A>
+constexpr auto passByValue_v<mds::mdspan<T,E,L,A>> = true;
+
+
+// A view is itself a reference — passing it by value is equivalent to passing by reference.
+template <typename T, typename E, typename L> requires ( !std::is_const_v<T> )
+struct ReferenceMF<mds::mdspan<T,E,L>> : std::type_identity<mds::mdspan<T,E,L>> {};
+
+template <typename T, typename E, typename L> requires ( !std::is_const_v<T> )
+struct ConstReferenceMF<mds::mdspan<T,E,L>> : std::type_identity<mds::mdspan<const T,E,L>> {};
+
+
+/// @brief The extents of a view as an `Extents` array.
+template <typename T, typename E, typename L, typename A>
+constexpr Extents<E::rank()> extentsOf(const mds::mdspan<T,E,L,A>& mav)
+{
+  Extents<E::rank()> res{};
+  for (size_t r=0; r<E::rank(); ++r) res[r]=static_cast<size_t>(mav.extent(r));
+  return res;
+}
+
+/// @brief The strides of a view as an `Extents` array. For strided layouts (`layout_stride`, `layout_left`, `layout_right`).
+template <typename T, typename E, typename L, typename A>
+constexpr Extents<E::rank()> stridesOf(const mds::mdspan<T,E,L,A>& mav)
+{
+  Extents<E::rank()> res{};
+  for (size_t r=0; r<E::rank(); ++r) res[r]=static_cast<size_t>(mav.stride(r));
+  return res;
+}
+
+
+/// @brief Checks the indices against the extents, axis by axis. Active only in debug builds (`NDEBUG` not defined).
+/// @throws std::range_error naming the first index that is out of range.
+template <size_t RANK>
+void checkBounds(Extents<RANK> extents, std::convertible_to<size_t> auto ... i) requires (sizeof...(i)==RANK)
 {
 #ifndef   NDEBUG
-  if (m1.extents!=m2.extents) throw std::runtime_error("Extent mismatch in "+message+": "+toStringJSON(m1.extents)+" "+toStringJSON(m2.extents));
+  auto e=extents.begin();
+  (... , [&] {
+    if (auto eComp=e++; static_cast<size_t>(i) >= *eComp)
+      throw std::range_error("Index position: "+std::to_string(eComp-extents.begin())+", index value: "+std::to_string(i)+", extent: "+std::to_string(*eComp));
+  } () );
+#else
+  (void)extents; (... , (void)i); // silence unused warning
+#endif // NDEBUG
+}
+
+
+/// @brief Debug-mode extent check between two views of the same rank. Throws `std::runtime_error` on mismatch.
+template <multi_array_view V1, multi_array_view V2> requires ( V1::rank()==V2::rank() )
+void checkExtents(V1 m1, V2 m2, std::string message)
+{
+#ifndef   NDEBUG
+  if (extentsOf(m1)!=extentsOf(m2)) throw std::runtime_error("Extent mismatch in "+message+": "+toStringJSON(extentsOf(m1))+" "+toStringJSON(extentsOf(m2)));
 #else
   (void)m1; (void)m2; (void)message; // silence unused warnings
 #endif // NDEBUG
@@ -209,20 +201,22 @@ void checkExtents(MultiArrayConstView<T1,RANK> m1, MultiArrayConstView<T2,RANK> 
 
 /// @brief Element-by-element equality test. Traverses all elements via `incrementMultiIndex`.
 /// @note Not spelled `operator==` — this can be an expensive operation.
-template <typename T1, typename T2, size_t RANK>
-bool isEqual(MultiArrayConstView<T1,RANK> m1, MultiArrayConstView<T2,RANK> m2)
+template <multi_array_view V1, multi_array_view V2> requires ( V1::rank()==V2::rank() )
+bool isEqual(V1 m1, V2 m2)
 {
   checkExtents(m1,m2,"MultiArrayView comparison");
+  if (m1.empty()) return true;
+  const Extents<V1::rank()> extents{extentsOf(m1)};
   bool res=true;
-  for (Extents<RANK> idx{}; idx[0]!=m1.extents[0]; incrementMultiIndex(idx,m1.extents))
-    res &= ( m1(idx)==m2(idx) );
+  for (Extents<V1::rank()> idx{}; idx[0]!=extents[0]; incrementMultiIndex(idx,extents))
+    res &= ( m1[idx]==m2[idx] );
   return res;
 }
 
 
 namespace multiarray {
 
-/// @brief Computes first-index-fastest strides from extents (`std::layout_left`; column-major for rank 2):
+/// @brief Computes first-index-fastest strides from extents (`layout_left`; column-major for rank 2):
 /// `strides[0]=1`, `strides[i]=strides[i-1]*extents[i-1]`.
 ///
 /// This is the memory layout of every owning `MultiArray`. Note that `incrementMultiIndex` iterates in the
@@ -240,6 +234,17 @@ template <size_t RANK>
 auto calculateExtent(Extents<RANK> extents)
 {
   return std::ranges::fold_left(extents,1uz,std::multiplies{});
+}
+
+/// @brief The view with the given extents and strides whose element of all-zero indices is `*data`.
+///
+/// For views that `mds::submdspan` doesn't give, e.g. over a buffer that is not a `MultiArray`:
+/// `stridedView(buffer.data()+offset,extents,strides)`. The strides must be positive (a requirement of `layout_stride`).
+template <typename T, size_t RANK>
+MultiArrayView<T,RANK> stridedView(T* data, Extents<RANK> extents, Extents<RANK> strides)
+{
+  using E = mds::dextents<size_t,RANK>;
+  return MultiArrayView<T,RANK>{data, mds::layout_stride::mapping<E>{E{extents},strides}};
 }
 
 /// @brief Initializer for storage of size `e` whose contents the caller overwrites before reading them.
@@ -270,15 +275,22 @@ auto copyInit(const std::ranges::sized_range auto& input) {return [&] (size_t e)
 } // multiarray
 
 
-/// @brief Debug-mode check that a view covers its storage as an owning `MultiArray` of the same extents
-/// would: offset 0 and first-index-fastest strides. Throws `std::invalid_argument` otherwise.
-/// For functions that address the flat storage directly; a sub-block or slice view fails it.
-template <typename T, size_t RANK>
-void checkContiguous(MultiArrayView<T,RANK> mav, std::string message)
+/// @brief Debug-mode check that a view is contiguous in memory in the order of an owning `MultiArray` of the same
+/// extents: first-index-fastest strides. Throws `std::invalid_argument` otherwise.
+/// For functions that address the elements through `data_handle()` directly; a slice with gaps fails it.
+///
+/// A `layout_left` view, such as a `MultiArray`'s own, is contiguous by its type, and is not checked at run time.
+/// The view needn't be of a whole array: a contiguous block of a larger one passes, e.g. the slice of a state at
+/// fixed last indices.
+template <typename T, typename E, typename L>
+void checkContiguous(mds::mdspan<T,E,L> mav, std::string message)
 {
 #ifndef   NDEBUG
-  if (mav.offset!=0 || mav.strides!=multiarray::calculateStrides(mav.extents))
-    throw std::invalid_argument(message+" needs a full, contiguous array; got offset "+std::to_string(mav.offset)+" and strides "+toStringJSON(mav.strides));
+  if constexpr (!std::same_as<L,mds::layout_left>) {
+    if (!mav.empty() && stridesOf(mav)!=multiarray::calculateStrides(extentsOf(mav)))
+      throw std::invalid_argument(message+" needs a contiguous array, first index fastest; got strides "+toStringJSON(stridesOf(mav))+" for extents "+toStringJSON(extentsOf(mav)));
+  }
+  else { (void)mav; (void)message; }
 #else
   (void)mav; (void)message; // silence unused warnings
 #endif // NDEBUG
@@ -287,29 +299,34 @@ void checkContiguous(MultiArrayView<T,RANK> mav, std::string message)
 
 /// @brief Owning, move-only, rank-`RANK` array. Non-copyable; follows value semantics regarding constness.
 /**
- * Derives from `MultiArrayConstView<T,RANK>` to expose the full view interface.
- * The `dataView` span in the base is re-seated to `data_` after each construction or move.
+ * A `std::vector` with its extents, stored first index fastest. C++ has no standard owning counterpart of
+ * `std::mdspan`, so this thin type stays. It holds no view of itself: `view()` makes one from the storage as it is
+ * at the time of the call, so moving or loading an array leaves nothing to re-seat, and a view taken before the
+ * storage is reallocated dangles like any pointer into a `std::vector`.
+ *
+ * It converts implicitly to the views of its rank, to those of mutable elements only if non-const. Function templates
+ * that deduce the rank from their argument need `ma.view()`.
  *
  * @note The storage type `std::vector<T>` may eventually be replaced by `kokkos::View`
  * or `std::valarray` for better HPC integration.
  */
 template <typename T, size_t RANK>
 requires ( !std::is_const_v<T> )
-class MultiArray : public MultiArrayConstView<T,RANK>
+class MultiArray
 {
 public:
   using StorageType = multiarray::StorageType<T>;
-  
+
+  using View = MultiArrayContiguousView<T,RANK>; ///< what `view()` gives for a mutable array
+  using ConstView = MultiArrayContiguousView<const T,RANK>; ///< what `view()` gives for a const array
+
   MultiArray(const MultiArray&) = delete; MultiArray& operator=(const MultiArray&) = delete;
-  
+
   MultiArray(MultiArray&&) = default; MultiArray& operator=(MultiArray&&) = default;
 
   /// @brief Primary constructor. @p initializer is a callable `(size_t totalElements) -> StorageType`.
   MultiArray(Extents<RANK> extents, auto initializer) requires requires (size_t e) { { initializer(e) } -> std::convertible_to<StorageType>;}
-    : MultiArrayConstView<T,RANK>{extents,multiarray::calculateStrides(extents),0}, data_{initializer(multiarray::calculateExtent(extents))}
-  {
-    this->dataView=std::span<T>(data_);
-  }
+    : extents_{extents}, data_{initializer(multiarray::calculateExtent(extents))} {}
 
   /// @brief Constructs an array with given extents and unspecified contents (see `multiarray::noInit`).
   explicit MultiArray(Extents<RANK> extents) : MultiArray{extents,multiarray::noInit<T>} {}
@@ -319,37 +336,85 @@ public:
   // removed: It contradicts the library's own semantics, as this constructor is the one place where a silent deep copy hides behind constructor syntax.
 
   /// @brief Named copy: constructs a new owning array with a deep copy of @p ma's data.
-  friend MultiArray copy(const MultiArray& ma) {return MultiArray{ma.extents, [&] (size_t) {return ma.dataStorage();}};}
+  friend MultiArray copy(const MultiArray& ma) {return MultiArray{ma.extents_, [&] (size_t) {return ma.data_;}};}
 
-  /// @brief Element-by-element assignment from a const view of compatible type.
+  /// @brief Element-by-element assignment from a view of compatible element type, of any strided layout.
   /// @note Not `operator=` — this is an expensive operation.
   /// @note `assignTo` copies the *source* into `*this` (the name is counterintuitive).
-  template <typename TT>
-  void assignTo(MultiArrayConstView<TT,RANK> macv)
+  template <typename TT, typename L>
+  void assignTo(mds::mdspan<TT, mds::dextents<size_t,RANK>, L> macv)
   {
 #ifndef   NDEBUG
-    if (this->dataView.data()==macv.dataView.data())
+    if (data_.data()==macv.data_handle())
       throw std::runtime_error("Self assignment attempted in MultiArray");
 #endif // NDEBUG
-    checkExtents(*this,macv,"MultiArrayView assignment");
+    checkExtents(view(),macv,"MultiArrayView assignment");
+    if (data_.empty()) return;
 
-    for (Extents<RANK> idx{}; idx[0]!=this->extents[0]; incrementMultiIndex(idx,this->extents)) (*this)(idx)=macv(idx);
+    const View self{view()};
+    for (Extents<RANK> idx{}; idx[0]!=extents_[0]; incrementMultiIndex(idx,extents_)) self[idx]=macv[idx];
   }
 
-  /// @brief Explicit const view, useful where implicit conversion is suppressed.
-  MultiArrayConstView<T,RANK> constView() const {return *this;}
-  
-  /// @brief Explicit mutable view.
-  auto mutableView() {return MultiArrayView<T, RANK>{this->extents,this->strides,0,data_};}
-  
-  /// @brief Implicit conversion to a mutable view.
-  operator MultiArrayView<T,RANK>() {return mutableView();}
+  /// @name Views
+  /// Made from the storage at the time of the call; see the class description.
+  //@{
+  /// @brief The contiguous view of the whole array: of mutable elements for a mutable array, of immutable ones for a const array.
+  View view() {return View{data_.data(),extents_};}
+  ConstView view() const {return ConstView{data_.data(),extents_};}
 
-  /// @brief Non-const element access, forwarding to the base const overload via `const_cast`.
-  T& operator()(auto&&... i) {return const_cast<T&>(static_cast<MultiArrayConstView<T,RANK>>(*this)(FWD(i)...)) ;}
-  
-  /// @brief Const element access. This overload is needed to prevent the non-const overload from shadowing the base.
-  const T& operator()(auto&&... i) const {return static_cast<MultiArrayConstView<T,RANK>>(*this)(FWD(i)...) ;}
+  /// @brief Explicit const view, also of a mutable array.
+  ConstView constView() const {return view();}
+
+  /// @brief Explicit mutable view.
+  View mutableView() {return view();}
+
+  operator View() {return view();}
+  operator ConstView() const {return view();}
+
+  /// @brief Implicit conversion to the strided view, the parameter type of functions that also take slices.
+  operator MultiArrayView<T,RANK>() {return view();}
+  operator MultiArrayConstView<T,RANK>() const {return view();}
+  //@}
+
+  /// @name Element access
+  /// By one index per axis, or by an `Extents<RANK>` multi-index. Bounds-checked in debug builds (`std::range_error`).
+  //@{
+  T& operator[](std::convertible_to<size_t> auto ... i) requires (sizeof...(i)==RANK)
+  {
+    checkBounds(extents_,i...); return view()[static_cast<size_t>(i)...];
+  }
+
+  const T& operator[](std::convertible_to<size_t> auto ... i) const requires (sizeof...(i)==RANK)
+  {
+    checkBounds(extents_,i...); return view()[static_cast<size_t>(i)...];
+  }
+
+  T& operator[](Extents<RANK> idx)
+  {
+    std::apply([this] (auto ... i) { checkBounds(extents_,i...); },idx); return view()[idx];
+  }
+
+  const T& operator[](Extents<RANK> idx) const
+  {
+    std::apply([this] (auto ... i) { checkBounds(extents_,i...); },idx); return view()[idx];
+  }
+  //@}
+
+  /// @name Shape
+  /// Named as in `mdspan`. `extentsOf(ma)` and `stridesOf(ma)` give the extents and strides as `Extents` arrays.
+  //@{
+  static constexpr size_t rank() {return RANK;}
+
+  size_t extent(size_t r) const {return extents_[r];}
+
+  /// @brief The number of elements.
+  size_t size() const {return data_.size();}
+
+  friend Extents<RANK> extentsOf(const MultiArray& ma) {return ma.extents_;}
+
+  /// @brief First index fastest: see `multiarray::calculateStrides`.
+  friend Extents<RANK> stridesOf(const MultiArray& ma) {return multiarray::calculateStrides(ma.extents_);}
+  //@}
 
   /// @brief Direct access to the underlying storage vector.
   StorageType& dataStorage() {return data_;}
@@ -359,8 +424,7 @@ public:
   friend void tag_invoke( const json::value_from_tag&, json::value& jv, const MultiArray& ma )
   {
     jv = json::object{
-      { "extents" , json::value_from(ma.extents) },
-      //    { "strides" , ma.strides },
+      { "extents" , json::value_from(ma.extents_) },
       { "data", json::value_from(ma.data_) }
     };
   }
@@ -372,25 +436,19 @@ public:
       json::value_to<Extents<RANK>>(jv.as_object().at("extents")),
       multiarray::copyInit<T>( json::value_to<StorageType>(jv.as_object().at("data") ) ) };
   }
-  
+
 private:
+  Extents<RANK> extents_;
+
   StorageType data_;
 
   friend class boost::serialization::access;
-  
-  /// @brief Boost.Serialization save: archives extents and raw data. @note Transitional — will be superseded by HDF5.
+
+  /// @brief Boost.Serialization: archives extents and raw data, in the format of the library's earlier versions.
+  /// @note Transitional — will be superseded by HDF5.
   /// The library uses only Boost.Serialization's headers: whoever writes or reads archives links the compiled library.
-  template<class Archive> void save(Archive& ar, const unsigned int) const {ar & this->extents & data_;}
+  template<class Archive> void serialize(Archive& ar, const unsigned int) {ar & extents_ & data_;}
 
-  /// @brief Boost.Serialization load: restores extents and data, then recomputes strides.
-  template<class Archive> void load(Archive& ar, const unsigned int)
-  {
-    ar & this->extents & data_; this->strides=multiarray::calculateStrides(this->extents); this->offset=0;
-    this->dataView=std::span<T>(data_);
-  }
-
-  BOOST_SERIALIZATION_SPLIT_MEMBER()
-  
 };
 
 

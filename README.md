@@ -57,18 +57,34 @@ int main()
   auto jc{hermitianConjugateOf(sm) % a + sm % hermitianConjugateOf(a)};  // direct product: qubit on axis 0, mode on axis 1
 
   MultiArray<dcomp,2> psi{{2,N},multiarray::zeroInit<dcomp>}, dpsi{{2,N},multiarray::zeroInit<dcomp>};
-  psi(0,1)=1.;                                   // |0⟩|1⟩
+  psi[0,1]=1.;                                   // |0⟩|1⟩
   jc(0.,psi,dpsi);                               // accumulates jc|0⟩|1⟩ = |1⟩|0⟩ into dpsi
 }
 ```
 
 Application accumulates into its last argument and applies no factor $1/i$ (C++QED stores $H/i$). A diagonal whose coefficients don't factorize over the axes goes into the operator's `diagonals` map directly. CI compiles and runs this example against the installed library: it is the first part of [`tests/consumer/consumer.cc`](tests/consumer/consumer.cc).
 
+### Arrays and views
+
+`MultiArray<T,RANK>` owns its elements, stored first index fastest, and is move-only. Views are `mdspan`s (`std::mdspan`, or the Kokkos reference implementation where the standard library lacks it; both are reached as `mds::`):
+
+- `MultiArrayView<T,RANK>` is `mds::mdspan<T, mds::dextents<size_t,RANK>, mds::layout_stride>`, the parameter type of application. An owning array converts to it, and so does any strided `mdspan` of the same rank.
+- `ma.view()` is the contiguous (`layout_left`) view of an owning array, and `mds::submdspan` takes slices.
+
+An operator on one subsystem thus applies to the slices of a larger state, as C++QED does it. With the objects of the example above, the mode's $a$ on the slice of `psi` at qubit index 0:
+
+```cpp
+a(0., mds::submdspan(psi.view(),0,mds::full_extent), mds::submdspan(dpsi.view(),0,mds::full_extent));
+```
+
+A view doesn't know the array it is a slice of. `applyToSlice` takes the size of the whole state as an argument, and chooses the loop accordingly.
+
 ## Features
 
 - **Arbitrary rank**: `MultiDiagonal<RANK>` for any compile-time arity $M$, including composition at arbitrary rank
 - **Closed algebra**: composition, direct product, addition, scalar multiplication, Hermitian conjugation — with exact signed-offset arithmetic
-- **Application**: accumulates $A\psi$ into a state vector, which may be a strided slice of a larger array. Loop nests generated at compile time with Boost.Hana run in memory order, axis 0 innermost, from addresses computed once. Small views, a short axis 0 such as a qubit (which is unrolled), and slices of up to 512 amplitudes of a state larger than cache are applied one diagonal at a time; otherwise the diagonals contributing to a row are summed before one store. It applies no factor $1/i$: C++QED's convention is to store $A = H/i$.
+- **Application**: accumulates $A\psi$ into a state vector, which may be a strided slice of a larger array. Loop nests generated at compile time with Boost.Hana run in memory order, axis 0 innermost, from addresses computed once. Small views, a short axis 0 such as a qubit (which is unrolled), and slices of up to 512 amplitudes of a state larger than cache (`applyToSlice`, which is told the size of the state) are applied one diagonal at a time; otherwise the diagonals contributing to a row are summed before one store. It applies no factor $1/i$: C++QED's convention is to store $A = H/i$.
+- **Standard views**: states are passed as `mdspan`s, and slices are taken with `submdspan`; only the owning array is the library's own
 - **Move-only semantics**: no accidental copies of large diagonal arrays; deep copies are explicit (`copy`)
 - **Deterministic results**: diagonals are stored in an ordered map keyed by signed offsets, so accumulation order in composition is well-defined and reproducible across platforms
 - **JSON serialization**: written and read back via Boost.JSON `tag_invoke`, useful for testing and debugging
@@ -96,7 +112,8 @@ Measurements, causes and outlook, including the interaction picture: [Performanc
 - C++23 compiler (GCC ≥ 13, Clang ≥ 17)
 - [Boost](https://www.boost.org/) ≥ 1.80: the headers (Hana, and Serialization for `MultiArray`'s save and load) and the compiled Boost.JSON. Writing or reading Boost.Serialization archives needs the compiled Boost.Serialization, which the library doesn't link; the tests do
 - [Eigen3](https://eigen.tuxfamily.org/) ≥ 3.4
-- CMake ≥ 3.24 (for the build/test/install machinery; as a header-only library it can also be consumed by simply adding `include/` to the include path and writing `#include <multidiagonal/MultiDiagonal.h>`)
+- `mdspan` with `submdspan`: the standard library's where it has both (`std::submdspan` is C++26), and otherwise the [Kokkos reference implementation](https://github.com/kokkos/mdspan) ≥ 5.3 (header-only, Apache-2.0 WITH LLVM-exception). The CMake build uses an installed one when found, and otherwise fetches it at a pinned commit. No compiler the library is tested with has `std::submdspan` yet, so the reference implementation is what is tested
+- CMake ≥ 3.24 (for the build/test/install machinery; as a header-only library it can also be consumed by simply adding `include/` and the `mdspan` headers to the include path and writing `#include <multidiagonal/MultiDiagonal.h>`)
 
 ## Building and testing
 
@@ -108,12 +125,12 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-(Debug enables the checks of the time-stepping loop, which the test suite exercises: element access against the bounds, and the dimensions of a state against those of the operator applied to it. The algebra — addition and composition — checks the dimensions of its operands in every build. CI runs the Debug×Release matrix on GCC and Clang.)
+(Debug enables the checks of the time-stepping loop, which the test suite exercises: element access of an owning array against the bounds, and the dimensions of a state against those of the operator applied to it. Element access through a view, `v[i,j]`, is `mdspan`'s own and unchecked; `v.at(i,j)` checks in every build. The algebra — addition and composition — checks the dimensions of its operands in every build. CI runs the Debug×Release matrix on GCC and Clang.)
 
 Options:
 - `BUILD_TESTING=OFF` skips the tests, `MULTIDIAGONAL_BUILD_BENCHMARKS=OFF` the benchmarks, and `MULTIDIAGONAL_BENCHMARK_NATIVE=OFF` compiles the benchmarks without `-march=native`. Tests and benchmarks are built only when the library is the top-level project.
 - `MULTIDIAGONAL_INSTALL` generates the install rules: on by default in a top-level build, off when the library is a subproject.
-- The tests use an installed Catch2 3 when found, and otherwise fetch Catch2 at a pinned commit. Without network, pass `-DFETCHCONTENT_FULLY_DISCONNECTED=ON -DFETCHCONTENT_SOURCE_DIR_CATCH2=<copy of the Catch2 source tree>`.
+- The tests use an installed Catch2 3 when found, and otherwise fetch Catch2 at a pinned commit; likewise the library and the Kokkos `mdspan`. Without network, pass `-DFETCHCONTENT_FULLY_DISCONNECTED=ON` with `-DFETCHCONTENT_SOURCE_DIR_CATCH2=<copy of the Catch2 source tree>` and `-DFETCHCONTENT_SOURCE_DIR_MDSPAN=<copy of the mdspan source tree>`.
 
 ## Integration into a CMake project
 
@@ -142,7 +159,7 @@ find_package(cppqed-multidiagonal 0.6 REQUIRED)
 target_link_libraries(MyTarget PUBLIC cppqed::multidiagonal)
 ```
 
-While the major version is 0, a new minor version may change the API, so a request for 0.6 accepts 0.6.x but not 0.5 or 0.7. The library sets C++23 for its consumers, and needs Boost ≥ 1.80 and Eigen ≥ 3.4 (Eigen 5 included).
+While the major version is 0, a new minor version may change the API, so a request for 0.6 accepts 0.6.x but not 0.5 or 0.7. The library sets C++23 for its consumers, and needs Boost ≥ 1.80, Eigen ≥ 3.4 (Eigen 5 included) and the Kokkos `mdspan` ≥ 5.3. A fetched `mdspan` is installed along with the library.
 
 Either way, the headers are included with their directory prefix, e.g. `#include <multidiagonal/MultiDiagonal.h>`.
 
@@ -150,7 +167,8 @@ Either way, the headers are included with their directory prefix, e.g. `#include
 ```
 include/multidiagonal/
   Traits.h — FWD, Boost.Hana/JSON setup, passByValue_v, ReferenceMF
-  MultiArray.h — generic rank-N array with strided view
+  Mdspan.h — where mdspan comes from: the standard library or the Kokkos reference implementation, as mds::
+  MultiArray.h — owning rank-N array; its views are mdspans
   MultiArrayComplex.h — dcomp specializations, directProduct, Eigen interop
   MultiDiagonal.h — multidiagonal operator algebra (incl. identity and composition)
 tests/

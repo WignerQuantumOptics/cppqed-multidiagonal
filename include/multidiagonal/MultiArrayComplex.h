@@ -86,14 +86,14 @@ template <typename N> concept scalar = std::convertible_to<N,double> || std::con
 template <size_t RANK>
 auto vectorize(MultiArray<dcomp,RANK>& ma)
 {
-  return Eigen::Map<CVector>{ma.dataStorage().data(), Eigen::Index(ma.dataView.size())};
+  return Eigen::Map<CVector>{ma.dataStorage().data(), Eigen::Index(ma.size())};
 }
 
 /// @brief Maps a const `MultiArray<dcomp,RANK>` to a const Eigen column vector (no data copy).
 template <size_t RANK>
 auto vectorize(const MultiArray<dcomp,RANK>& ma)
 {
-  return Eigen::Map<const CVector>{ma.dataStorage().data(), Eigen::Index(ma.dataView.size())};
+  return Eigen::Map<const CVector>{ma.dataStorage().data(), Eigen::Index(ma.size())};
 }
 
 
@@ -122,7 +122,7 @@ Extents<TWO_TIMES_RANK/2> halveExtents(Extents<TWO_TIMES_RANK> extents)
 template <size_t TWO_TIMES_RANK>
 auto matricize(MultiArray<dcomp,TWO_TIMES_RANK>& ma)
 {
-  const Eigen::Index matrixDim = Eigen::Index(multiarray::calculateExtent(halveExtents(ma.extents)));
+  const Eigen::Index matrixDim = Eigen::Index(multiarray::calculateExtent(halveExtents(extentsOf(ma))));
   return Eigen::Map<CMatrix>{ma.dataStorage().data(), matrixDim, matrixDim};
 }
 
@@ -130,22 +130,23 @@ auto matricize(MultiArray<dcomp,TWO_TIMES_RANK>& ma)
 template <size_t TWO_TIMES_RANK>
 auto matricize(const MultiArray<dcomp,TWO_TIMES_RANK>& ma)
 {
-  const Eigen::Index matrixDim = Eigen::Index(multiarray::calculateExtent(halveExtents(ma.extents)));
+  const Eigen::Index matrixDim = Eigen::Index(multiarray::calculateExtent(halveExtents(extentsOf(ma))));
   return Eigen::Map<const CMatrix>{ma.dataStorage().data(), matrixDim, matrixDim};
 }
 
 
 /// @brief Tensor (outer) product of two complex multi-arrays.
 ///
-/// Returns a `MultiArray<dcomp, RANK1+RANK2>` with extents `concatenate(m1.extents, m2.extents)`.
+/// Returns a `MultiArray<dcomp, RANK1+RANK2>` whose extents are those of @p m1 followed by those of @p m2.
 /// Element `(i,j)` of the result is `func(m1[i], m2[j])`; defaults to pointwise multiplication.
-/// Storage layout: `result[i + stride*j]` where `stride = m1.dataView.size()`.
+/// Storage layout: `result[i + stride*j]` where `stride = m1.size()`.
 template <size_t RANK1, size_t RANK2>
 auto directProduct(const MultiArray<dcomp,RANK1>& m1, const MultiArray<dcomp,RANK2>& m2,
                    std::function<dcomp(dcomp,dcomp)> func=std::multiplies<dcomp>{} )
 {
-  MultiArray<dcomp,RANK1+RANK2> res{concatenate(m1.extents,m2.extents)};
-  for (size_t stride=m1.dataView.size(), i=0; i<stride; ++i) for (size_t j=0; j<m2.dataView.size(); ++j) res.dataStorage()[i+stride*j]=func(m1.dataView[i],m2.dataView[j]);
+  MultiArray<dcomp,RANK1+RANK2> res{concatenate(extentsOf(m1),extentsOf(m2))};
+  const auto &d1{m1.dataStorage()}, &d2{m2.dataStorage()};
+  for (size_t stride=d1.size(), i=0; i<stride; ++i) for (size_t j=0; j<d2.size(); ++j) res.dataStorage()[i+stride*j]=func(d1[i],d2[j]);
   return res;
 }
 
@@ -161,7 +162,7 @@ MultiArray<dcomp,RANK>& conj(MultiArray<dcomp,RANK>& ma)
 
 /// @brief Squared Frobenius norm: \f$\sum_{i}|a_i|^2\f$. Returns 0 for an empty array.
 template <size_t RANK>
-double frobeniusNormSqr(const MultiArray<dcomp,RANK>& ma) { return std::ranges::fold_left_first( ma.dataView | std::views::transform(sqrAbs), std::plus{} ).value_or(0.); }
+double frobeniusNormSqr(const MultiArray<dcomp,RANK>& ma) { return std::ranges::fold_left_first( ma.dataStorage() | std::views::transform(sqrAbs), std::plus{} ).value_or(0.); }
 
 /// @brief Frobenius norm: \f$\sqrt{\sum_{i}|a_i|^2}\f$.
 template <size_t RANK>
@@ -170,14 +171,14 @@ double frobeniusNorm(const MultiArray<dcomp,RANK>& ma) { return sqrt( frobeniusN
 /// @brief In-place Hermitian conjugation of a rank-`2R` matrix view @p mav.
 ///
 /// Conjugates the diagonal, and swaps `(i,j)` and `(j,i)` while conjugating both.
-/// Operates directly on flat storage, so @p mav must be full and contiguous (checked by `checkContiguous`
-/// in debug builds); pass an owning array as `ma.mutableView()`.
-template <size_t TWO_TIMES_RANK>
-void hermitianConjugateSelf(MultiArrayView<dcomp,TWO_TIMES_RANK> mav)
+/// Addresses the elements through `data_handle()`, so @p mav must be contiguous, first index fastest: a `layout_left`
+/// view is by its type, any other is checked by `checkContiguous` in debug builds. Pass an owning array as `ma.view()`.
+template <typename E, typename L> requires ( !(E::rank()%2) )
+void hermitianConjugateSelf(mds::mdspan<dcomp,E,L> mav)
 {
   checkContiguous(mav,"hermitianConjugateSelf");
-  const size_t matrixDim = multiarray::calculateExtent(halveExtents(mav.extents));
-  auto _=[&] (size_t i, size_t j) -> dcomp& {return mav.dataView[i+matrixDim*j];};
+  const size_t matrixDim = multiarray::calculateExtent(halveExtents(extentsOf(mav)));
+  auto _=[data=mav.data_handle(),matrixDim] (size_t i, size_t j) -> dcomp& {return data[i+matrixDim*j];};
   for (size_t i=0; i<matrixDim; ++i) {
     _(i,i)=conj(_(i,i));
     for (size_t j=i+1; j<matrixDim; ++j) {
@@ -194,14 +195,14 @@ void hermitianConjugateSelf(MultiArrayView<dcomp,TWO_TIMES_RANK> mav)
 /// `mav(i,j) + conj(mav(j,i))`, and `mav(j,i)` its conjugate.
 /// C++QED's master equation uses it to complete \f$(H_\text{eff}/i)\rho\f$ to
 /// \f$(H_\text{eff}/i)\rho + \rho\,(H_\text{eff}/i)^\dagger\f$, and to make \f$\rho\f$ exactly Hermitian after each step.
-/// Operates directly on flat storage, so @p mav must be full and contiguous (checked by `checkContiguous`
-/// in debug builds).
-template <size_t TWO_TIMES_RANK>
-void twoTimesRealPartOfSelf(MultiArrayView<dcomp,TWO_TIMES_RANK> mav)
+/// Addresses the elements through `data_handle()`, so @p mav must be contiguous, first index fastest: a `layout_left`
+/// view is by its type, any other is checked by `checkContiguous` in debug builds.
+template <typename E, typename L> requires ( !(E::rank()%2) )
+void twoTimesRealPartOfSelf(mds::mdspan<dcomp,E,L> mav)
 {
   checkContiguous(mav,"twoTimesRealPartOfSelf");
-  const size_t matrixDim = multiarray::calculateExtent(halveExtents(mav.extents));
-  auto _=[&] (size_t i, size_t j) -> dcomp& {return mav.dataView[i+matrixDim*j];};
+  const size_t matrixDim = multiarray::calculateExtent(halveExtents(extentsOf(mav)));
+  auto _=[data=mav.data_handle(),matrixDim] (size_t i, size_t j) -> dcomp& {return data[i+matrixDim*j];};
   for (size_t i=0; i<matrixDim; ++i) {
     _(i,i)=2.*real(_(i,i));
     for (size_t j=i+1; j<matrixDim; ++j) _(j,i)=conj(_(i,j)=_(i,j)+conj(_(j,i)));

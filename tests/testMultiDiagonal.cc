@@ -4,6 +4,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <cmath>
+#include <utility>
 
 using namespace cppqedutils;
 using quantumoperator::MultiDiagonal;
@@ -143,9 +144,9 @@ TEST_CASE("application accumulates and ignores t", "[multidiagonal]")
 {
   auto id = md::identity(3);
   MultiArray<dcomp,1> psi{{3}, multiarray::zeroInit<dcomp>}, d{{3}, multiarray::zeroInit<dcomp>};
-  psi(1)=2.+1i;
+  psi[1]=2.+1i;
   id(0., psi, d); id(1., psi, d);
-  CHECK(d(1) == 2.*psi(1));
+  CHECK(d[1] == 2.*psi[1]);
 }
 
 
@@ -153,9 +154,9 @@ TEST_CASE("the empty operator is a no-op", "[multidiagonal]")
 {
   MultiDiagonal<1> zero;
   MultiArray<dcomp,1> psi{{3}, multiarray::zeroInit<dcomp>}, d{{3}, multiarray::zeroInit<dcomp>};
-  psi(0)=1.;
+  psi[0]=1.;
   CHECK_NOTHROW(zero(0., psi, d));
-  CHECK(d(0) == 0.);
+  CHECK(d[0] == 0.);
 }
 
 
@@ -163,15 +164,15 @@ TEST_CASE("a zero-extent diagonal on a non-leading axis is skipped in applicatio
 {
   using quantumoperator::multidiagonal::identity;
   auto a1 = destroy(1);                               // cutoff 1: |o| = D, no entries
-  REQUIRE(a1.diagonals.begin()->second.extents == Extents<1>{0});
+  REQUIRE(extentsOf(a1.diagonals.begin()->second) == Extents<1>{0});
   auto op = identity(3)%identity(1) + identity(3)%a1; // the zero-extent diagonal sits on axis 1
   REQUIRE(op.diagonals.size() == 2);
   CHECK(approxEqual(densify(op), CMatrix::Identity(3,3)));
 
   MultiArray<dcomp,2> psi{{3,1}, multiarray::zeroInit<dcomp>}, d{{3,1}, multiarray::zeroInit<dcomp>};
-  psi(1,0)=2.+1i;
+  psi[1,0]=2.+1i;
   op.applyByRows(psi, d);
-  CHECK(d(1,0) == psi(1,0));
+  CHECK(d[1,0] == psi[1,0]);
 }
 
 
@@ -489,7 +490,7 @@ void apply(Shape shape, const MultiDiagonal<RANK>& md, MultiArrayConstView<dcomp
   }
 }
 
-/// Applies @p md through views into larger buffers, each side with its own strides and offset, as when C++QED
+/// Applies @p md through views into larger buffers, each side with its own strides and first element, as when C++QED
 /// applies an operator to slices of a state. Returns the result in flat order (axis 0 fastest), and checks that
 /// the dpsidt buffer is untouched outside the view.
 template <size_t RANK>
@@ -504,13 +505,13 @@ CVector applyThroughViews(const MultiDiagonal<RANK>& md, const CVector& psiFlat,
 
   const dcomp sentinel{-7.,3.};
   std::vector<dcomp> psiBuffer(bufferSize(stridesPsi,offsetPsi),sentinel), dpsidtBuffer(bufferSize(stridesDpsidt,offsetDpsidt),sentinel);
-  MultiArrayView<dcomp,RANK> psi{ext,stridesPsi,offsetPsi,std::span<dcomp>{psiBuffer}}, dpsidt{ext,stridesDpsidt,offsetDpsidt,std::span<dcomp>{dpsidtBuffer}};
+  const auto psi{multiarray::stridedView(psiBuffer.data()+offsetPsi,ext,stridesPsi)}, dpsidt{multiarray::stridedView(dpsidtBuffer.data()+offsetDpsidt,ext,stridesDpsidt)};
 
-  for (Extents<RANK> idx{}; idx[0]!=ext[0]; incrementMultiIndex(idx,ext)) {psi(idx)=psiFlat(flatIndex(idx)); dpsidt(idx)=0.;}
+  for (Extents<RANK> idx{}; idx[0]!=ext[0]; incrementMultiIndex(idx,ext)) {psi[idx]=psiFlat(flatIndex(idx)); dpsidt[idx]=0.;}
   apply<RANK>(shape, md, psi, dpsidt);
 
   CVector res(psiFlat.size());
-  for (Extents<RANK> idx{}; idx[0]!=ext[0]; incrementMultiIndex(idx,ext)) {res(flatIndex(idx))=dpsidt(idx); dpsidt(idx)=sentinel;}
+  for (Extents<RANK> idx{}; idx[0]!=ext[0]; incrementMultiIndex(idx,ext)) {res(flatIndex(idx))=dpsidt[idx]; dpsidt[idx]=sentinel;}
   CHECK(std::ranges::all_of(dpsidtBuffer, [=] (dcomp v) {return v==sentinel;}));
   return res;
 }
@@ -639,26 +640,41 @@ TEST_CASE("application by rows: rows at the edges, and more diagonals per row th
   }
 }
 
-TEST_CASE("operator() takes one diagonal at a time for slices of up to 512 amplitudes of a state larger than cache — #27", "[multidiagonal]")
+TEST_CASE("applyToSlice takes one diagonal at a time for slices of up to 512 amplitudes of a state larger than cache — #27", "[multidiagonal]")
 {
   // Application accumulates. Onto a nonzero dpsidt the two shapes round differently, one diagonal at a time adding each
-  // diagonal's contribution in turn, by rows adding their sum once, so bitwise equality shows which one operator() took: by rows for a slice of 256 amplitudes of a state of 2^12 amplitudes, one diagonal at
-  // a time for the same slice of a state of 2^18; by rows for a slice of 768 in either.
-  for (size_t dim : {256uz,768uz}) for (size_t storage : {1uz<<12,1uz<<18}) {
-    CAPTURE(dim, storage);
+  // diagonal's contribution in turn, by rows adding their sum once, so bitwise equality shows which one was taken: by
+  // rows for a slice of 256 amplitudes of a state of 2^12 amplitudes, one diagonal at a time for the same slice of a
+  // state of 2^18; by rows for a slice of 768 in either.
+  // A view doesn't know the state it is a slice of, so operator() takes the slice for a whole state: by rows throughout.
+  for (size_t dim : {256uz,768uz}) for (size_t atLeast : {1uz<<12,1uz<<18}) {
+    const size_t columns=(atLeast+dim-1)/dim;
+    MultiArray<dcomp,2> psiState{{dim,columns}}, dpsidtState{{dim,columns}};
+    const size_t stateSize=psiState.size();
+    CAPTURE(dim, stateSize);
+    REQUIRE(stateSize>=atLeast);
     const auto [A, dense] = band(dim,2);
-    std::vector<dcomp> psiStorage(storage), dpsidtStorage(storage);
-    for (size_t k=0; k<storage; ++k) psiStorage[k]=dcomp(std::cos(0.7*double(k)), std::sin(1.3*double(k)));
-    const size_t offset=storage/2;   // a slice in the middle of the state
-    const MultiArrayConstView<dcomp,1> psi{{dim},{1},offset,std::span<const dcomp>{psiStorage}};
-    const auto applied = [&] (Shape shape) {
-      for (size_t k=0; k<storage; ++k) dpsidtStorage[k]=dcomp(1e3+0.1*double(k), std::sin(0.3*double(k)));
-      apply(shape, A, psi, MultiArrayView<dcomp,1>{{dim},{1},offset,std::span<dcomp>{dpsidtStorage}});
-      return std::vector<dcomp>(dpsidtStorage.begin()+ptrdiff_t(offset), dpsidtStorage.begin()+ptrdiff_t(offset+dim));
+    for (size_t k=0; k<stateSize; ++k) psiState.dataStorage()[k]=dcomp(std::cos(0.7*double(k)), std::sin(1.3*double(k)));
+    const size_t column=columns/2;   // a slice in the middle of the state
+    const auto psi = mds::submdspan(std::as_const(psiState).view(), mds::full_extent, column);
+    const auto dpsidt = mds::submdspan(dpsidtState.view(), mds::full_extent, column);
+    enum class Call {viaOperator, toSlice, byDiagonals, byRows};
+    const auto applied = [&] (Call call) {
+      for (size_t k=0; k<stateSize; ++k) dpsidtState.dataStorage()[k]=dcomp(1e3+0.1*double(k), std::sin(0.3*double(k)));
+      switch (call) {
+        case Call::viaOperator: A(0.,psi,dpsidt); break;
+        case Call::toSlice:     A.applyToSlice(psi,dpsidt,stateSize); break;
+        case Call::byDiagonals: A.applyByDiagonals(psi,dpsidt); break;
+        case Call::byRows:      A.applyByRows(psi,dpsidt); break;
+      }
+      std::vector<dcomp> res(dim);
+      for (size_t k=0; k<dim; ++k) res[k]=dpsidt[k];
+      return res;
     };
-    const auto chosen = applied(Shape::chosen), byDiagonals = applied(Shape::byDiagonals), byRows = applied(Shape::byRows);
+    const auto byDiagonals = applied(Call::byDiagonals), byRows = applied(Call::byRows);
     REQUIRE(byDiagonals != byRows);   // otherwise the test couldn't tell the shapes apart
-    CHECK(chosen == (dim<=512 && storage>=(1uz<<18) ? byDiagonals : byRows));
+    CHECK(applied(Call::toSlice) == (dim<=512 && stateSize>=(1uz<<18) ? byDiagonals : byRows));
+    CHECK(applied(Call::viaOperator) == byRows);
   }
 }
 
@@ -685,7 +701,7 @@ TEST_CASE("JSON round trip of MultiDiagonal — #18", "[multidiagonal][json]")
   REQUIRE(back.diagonals.size() == md.diagonals.size());
   for (auto&& [a,b] : std::views::zip(md.diagonals,back.diagonals)) {
     CHECK(a.first == b.first);
-    CHECK((a.second.extents == b.second.extents));
+    CHECK((extentsOf(a.second) == extentsOf(b.second)));
     CHECK(a.second.dataStorage() == b.second.dataStorage());
   }
 

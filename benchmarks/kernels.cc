@@ -161,7 +161,7 @@ template <size_t R> void zero(MultiArray<dcomp,R>& a) { for (auto& v : a.dataSto
 
 template <size_t R> CVector toVec(const MultiArray<dcomp,R>& a)
 {
-  const auto s=a.dataView; return Eigen::Map<const CVector>(s.data(),Eigen::Index(s.size()));
+  const auto& s=a.dataStorage(); return Eigen::Map<const CVector>(s.data(),Eigen::Index(s.size()));
 }
 
 /// Eigen sparse matrix of an arbitrary MultiDiagonal over the flattened (first-index-fastest) space
@@ -171,14 +171,14 @@ template <size_t R> Eigen::SparseMatrix<dcomp,Eigen::RowMajor> toSparse(const Mu
   Extents<R> str; str[0]=1; for (size_t i=1; i<R; ++i) str[i]=str[i-1]*ext[i-1];
   const Eigen::Index dim=Eigen::Index(str[R-1]*ext[R-1]);
   for (const auto& [off,diag] : md.diagonals) {
-    if (diag.dataView.empty()) continue;
-    for (Extents<R> k{}; k[0]!=diag.extents[0]; incrementMultiIndex(k,diag.extents)) {
+    if (!diag.size()) continue;
+    for (Extents<R> k{}; k[0]!=extentsOf(diag)[0]; incrementMultiIndex(k,extentsOf(diag))) {
       size_t r=0, c=0;
       for (size_t i=0; i<R; ++i) {
         r+=str[i]*(k[i]+size_t(std::max(-off[i],ptrdiff_t{0})));
         c+=str[i]*(k[i]+size_t(std::max( off[i],ptrdiff_t{0})));
       }
-      tr.emplace_back(int(r),int(c),diag(k));
+      tr.emplace_back(int(r),int(c),diag[k]);
     }
   }
   Eigen::SparseMatrix<dcomp,Eigen::RowMajor> S(dim,dim);
@@ -192,14 +192,14 @@ template <size_t R> Eigen::SparseMatrix<dcomp,Eigen::RowMajor> toSparse(const Mu
 /// per diagonal: base addresses computed once; the innermost loop runs over axis 0 with raw pointers
 template <size_t R> void hoisted(const MultiDiagonal<R>& md, const MultiArray<dcomp,R>& psi, MultiArray<dcomp,R>& y)
 {
-  const auto& str=psi.strides;
+  const auto str=stridesOf(psi);
   for (const auto& [off,diag] : md.diagonals) {
-    if (diag.dataView.empty()) continue;
-    const dcomp* d=diag.dataView.data(); const dcomp* x=psi.dataView.data(); dcomp* yp=y.dataStorage().data();
+    if (!diag.size()) continue;
+    const dcomp* d=diag.dataStorage().data(); const dcomp* x=psi.dataStorage().data(); dcomp* yp=y.dataStorage().data();
     ptrdiff_t baseY=0, baseX=0;
     for (size_t i=0; i<R; ++i) { baseY+=ptrdiff_t(str[i])*std::max(-off[i],ptrdiff_t{0}); baseX+=ptrdiff_t(str[i])*std::max(off[i],ptrdiff_t{0}); }
-    const size_t len=diag.extents[0];
-    Extents<R> outerExt=diag.extents; outerExt[0]=1;
+    const size_t len=extentsOf(diag)[0];
+    Extents<R> outerExt=extentsOf(diag); outerExt[0]=1;
     size_t dOff=0;
     for (Extents<R> k{}; k[0]!=1; incrementMultiIndex(k,outerExt)) {
       ptrdiff_t oy=baseY, ox=baseX; for (size_t i=1; i<R; ++i) { oy+=ptrdiff_t(str[i]*k[i]); ox+=ptrdiff_t(str[i]*k[i]); }
@@ -213,12 +213,12 @@ template <size_t R> void hoisted(const MultiDiagonal<R>& md, const MultiArray<dc
 /// rank 1, rows blocked so that the y block stays in L1 across all diagonals
 void rowBlocked(const MultiDiagonal<1>& md, const MultiArray<dcomp,1>& psi, MultiArray<dcomp,1>& y)
 {
-  const size_t N=psi.extents[0], B=1024; const dcomp* x=psi.dataView.data(); dcomp* yp=y.dataStorage().data();
+  const size_t N=extentsOf(psi)[0], B=1024; const dcomp* x=psi.dataStorage().data(); dcomp* yp=y.dataStorage().data();
   for (size_t r0=0; r0<N; r0+=B) for (const auto& [off,diag] : md.diagonals) {
     const ptrdiff_t o=off[0]; const size_t om=size_t(std::max(-o,ptrdiff_t{0})), op=size_t(std::max(o,ptrdiff_t{0})), len=N-size_t(std::abs(o));
     // diagonal entry k writes row k+om; rows [r0,r0+B) ↔ k ∈ [r0-om, r0+B-om) ∩ [0,len)
     const size_t kb = r0>om ? r0-om : 0, ke = std::min(len, r0+B>om ? r0+B-om : 0);
-    const dcomp* __restrict d=diag.dataView.data(); dcomp* __restrict ys=yp+om; const dcomp* __restrict xs=x+op;
+    const dcomp* __restrict d=diag.dataStorage().data(); dcomp* __restrict ys=yp+om; const dcomp* __restrict xs=x+op;
     for (size_t k=kb; k<ke; ++k) ys[k]+=textbookProduct(d[k],xs[k]);
   }
 }
@@ -226,11 +226,11 @@ void rowBlocked(const MultiDiagonal<1>& md, const MultiArray<dcomp,1>& psi, Mult
 /// rank-1 operator A on axis j of a rank-R state, not materialized; one diagonal at a time over the whole state
 template <size_t R> void broadcast(const MultiDiagonal<1>& A, size_t j, const MultiArray<dcomp,R>& psi, MultiArray<dcomp,R>& y)
 {
-  const size_t n=psi.extents[j], sj=psi.strides[j], blockOuter=sj*n, nOuter=psi.dataView.size()/blockOuter;
-  const dcomp* x=psi.dataView.data(); dcomp* yp=y.dataStorage().data();
+  const size_t n=extentsOf(psi)[j], sj=stridesOf(psi)[j], blockOuter=sj*n, nOuter=psi.size()/blockOuter;
+  const dcomp* x=psi.dataStorage().data(); dcomp* yp=y.dataStorage().data();
   for (const auto& [off,diag] : A.diagonals) {
     const ptrdiff_t o=off[0]; const size_t om=size_t(std::max(-o,ptrdiff_t{0})), op=size_t(std::max(o,ptrdiff_t{0})), len=n-size_t(std::abs(o));
-    const dcomp* d=diag.dataView.data();
+    const dcomp* d=diag.dataStorage().data();
     if (sj==1)
       for (size_t b=0; b<nOuter; ++b) { dcomp* __restrict ys=yp+b*n+om; const dcomp* __restrict xs=x+b*n+op; for (size_t k=0; k<len; ++k) ys[k]+=textbookProduct(d[k],xs[k]); }
     else
@@ -244,11 +244,11 @@ template <size_t R> void broadcast(const MultiDiagonal<1>& A, size_t j, const Mu
 /// the same, all diagonals per outer block (one slab along the axes > j), so that the slab stays in cache
 template <size_t R> void broadcastBlocked(const MultiDiagonal<1>& A, size_t j, const MultiArray<dcomp,R>& psi, MultiArray<dcomp,R>& y)
 {
-  const size_t n=psi.extents[j], sj=psi.strides[j], blockOuter=sj*n, nOuter=psi.dataView.size()/blockOuter;
-  const dcomp* x=psi.dataView.data(); dcomp* yp=y.dataStorage().data();
+  const size_t n=extentsOf(psi)[j], sj=stridesOf(psi)[j], blockOuter=sj*n, nOuter=psi.size()/blockOuter;
+  const dcomp* x=psi.dataStorage().data(); dcomp* yp=y.dataStorage().data();
   for (size_t b=0; b<nOuter; ++b) for (const auto& [off,diag] : A.diagonals) {
     const ptrdiff_t o=off[0]; const size_t om=size_t(std::max(-o,ptrdiff_t{0})), op=size_t(std::max(o,ptrdiff_t{0})), len=n-size_t(std::abs(o));
-    const dcomp* d=diag.dataView.data();
+    const dcomp* d=diag.dataStorage().data();
     for (size_t k=0; k<len; ++k) {
       const dcomp c=d[k]; dcomp* __restrict ys=yp+b*blockOuter+(k+om)*sj; const dcomp* __restrict xs=x+b*blockOuter+(k+op)*sj;
       for (size_t m=0; m<sj; ++m) ys[m]+=textbookProduct(c,xs[m]);
@@ -261,7 +261,7 @@ struct Tap { ptrdiff_t o; const dcomp* d; };
 
 std::vector<Tap> taps(const MultiDiagonal<1>& A)
 {
-  std::vector<Tap> res; for (const auto& [off,diag] : A.diagonals) res.push_back({off[0],diag.dataView.data()});
+  std::vector<Tap> res; for (const auto& [off,diag] : A.diagonals) res.push_back({off[0],diag.dataStorage().data()});
   return res;
 }
 
@@ -283,7 +283,7 @@ void diagonalsSlice(const MultiDiagonal<1>& A, size_t n, size_t s, const dcomp* 
 {
   for (const auto& [off,diag] : A.diagonals) {
     const ptrdiff_t o=off[0]; const size_t om=size_t(std::max(-o,ptrdiff_t{0})), op=size_t(std::max(o,ptrdiff_t{0})), len=n-size_t(std::abs(o));
-    const dcomp* d=diag.dataView.data(); dcomp* ys=y+om*s; const dcomp* xs=x+op*s;
+    const dcomp* d=diag.dataStorage().data(); dcomp* ys=y+om*s; const dcomp* xs=x+op*s;
     for (size_t k=0; k<len; ++k) ys[k*s]+=textbookProduct(d[k],xs[k*s]);
   }
 }
@@ -303,11 +303,11 @@ void caseA(bool smoke)
     zero(y); md.applyByRows(psi,y); check("A library_byRows",toVec(y),ref);
     zero(y); hoisted(md,psi,y); check("A hoisted",toVec(y),ref);
     zero(y); rowBlocked(md,psi,y); check("A rowBlocked",toVec(y),ref);
-    out("A_rank1","library",N,perOp([&]{md(0.,psi,y); doNotOptimize(y.dataView.data());}),nnz);
-    out("A_rank1","library_byDiagonals",N,perOp([&]{md.applyByDiagonals(psi,y); doNotOptimize(y.dataView.data());}),nnz);
-    out("A_rank1","library_byRows",N,perOp([&]{md.applyByRows(psi,y); doNotOptimize(y.dataView.data());}),nnz);
-    out("A_rank1","hoisted",N,perOp([&]{hoisted(md,psi,y); doNotOptimize(y.dataView.data());}),nnz);
-    out("A_rank1","rowBlocked",N,perOp([&]{rowBlocked(md,psi,y); doNotOptimize(y.dataView.data());}),nnz);
+    out("A_rank1","library",N,perOp([&]{md(0.,psi,y); doNotOptimize(y.dataStorage().data());}),nnz);
+    out("A_rank1","library_byDiagonals",N,perOp([&]{md.applyByDiagonals(psi,y); doNotOptimize(y.dataStorage().data());}),nnz);
+    out("A_rank1","library_byRows",N,perOp([&]{md.applyByRows(psi,y); doNotOptimize(y.dataStorage().data());}),nnz);
+    out("A_rank1","hoisted",N,perOp([&]{hoisted(md,psi,y); doNotOptimize(y.dataStorage().data());}),nnz);
+    out("A_rank1","rowBlocked",N,perOp([&]{rowBlocked(md,psi,y); doNotOptimize(y.dataStorage().data());}),nnz);
     out("A_rank1","eigen_sparse",N,perOp([&]{ye.noalias()+=S*x; doNotOptimize(ye.data());}),nnz);
   }
 }
@@ -336,10 +336,10 @@ void caseB(bool smoke)
     zero(y); jc.applyByDiagonals(psi,y); check("B library_byDiagonals",toVec(y),ref);
     zero(y); jc.applyByRows(psi,y); check("B library_byRows",toVec(y),ref);
     zero(y); hoisted(jc,psi,y); check("B hoisted",toVec(y),ref);
-    out("B_JC_modefast","library",2*N,perOp([&]{jc(0.,psi,y); doNotOptimize(y.dataView.data());}),nnz);
-    out("B_JC_modefast","library_byDiagonals",2*N,perOp([&]{jc.applyByDiagonals(psi,y); doNotOptimize(y.dataView.data());}),nnz);
-    out("B_JC_modefast","library_byRows",2*N,perOp([&]{jc.applyByRows(psi,y); doNotOptimize(y.dataView.data());}),nnz);
-    out("B_JC_modefast","hoisted",2*N,perOp([&]{hoisted(jc,psi,y); doNotOptimize(y.dataView.data());}),nnz);
+    out("B_JC_modefast","library",2*N,perOp([&]{jc(0.,psi,y); doNotOptimize(y.dataStorage().data());}),nnz);
+    out("B_JC_modefast","library_byDiagonals",2*N,perOp([&]{jc.applyByDiagonals(psi,y); doNotOptimize(y.dataStorage().data());}),nnz);
+    out("B_JC_modefast","library_byRows",2*N,perOp([&]{jc.applyByRows(psi,y); doNotOptimize(y.dataStorage().data());}),nnz);
+    out("B_JC_modefast","hoisted",2*N,perOp([&]{hoisted(jc,psi,y); doNotOptimize(y.dataStorage().data());}),nnz);
     out("B_JC_modefast","eigen_sparse",2*N,perOp([&]{ye.noalias()+=S*x; doNotOptimize(ye.data());}),nnz);
   }
 }
@@ -362,11 +362,11 @@ void caseC(bool smoke)
     zero(y); full.applyByDiagonals(psi,y); check("C library_byDiagonals",toVec(y),ref);
     zero(y); full.applyByRows(psi,y); check("C library_byRows",toVec(y),ref);
     const char* c = j==0 ? "C_axis0" : "C_axis2";
-    out(c,"diagonalwise",N,perOp([&]{broadcast(A,j,psi,y); doNotOptimize(y.dataView.data());}),nnz);
-    out(c,"blocked",N,perOp([&]{broadcastBlocked(A,j,psi,y); doNotOptimize(y.dataView.data());}),nnz);
-    out(c,"library_materialized",N,perOp([&]{full(0.,psi,y); doNotOptimize(y.dataView.data());}),nnz);
-    out(c,"library_materialized_byDiagonals",N,perOp([&]{full.applyByDiagonals(psi,y); doNotOptimize(y.dataView.data());}),nnz);
-    out(c,"library_materialized_byRows",N,perOp([&]{full.applyByRows(psi,y); doNotOptimize(y.dataView.data());}),nnz);
+    out(c,"diagonalwise",N,perOp([&]{broadcast(A,j,psi,y); doNotOptimize(y.dataStorage().data());}),nnz);
+    out(c,"blocked",N,perOp([&]{broadcastBlocked(A,j,psi,y); doNotOptimize(y.dataStorage().data());}),nnz);
+    out(c,"library_materialized",N,perOp([&]{full(0.,psi,y); doNotOptimize(y.dataStorage().data());}),nnz);
+    out(c,"library_materialized_byDiagonals",N,perOp([&]{full.applyByDiagonals(psi,y); doNotOptimize(y.dataStorage().data());}),nnz);
+    out(c,"library_materialized_byRows",N,perOp([&]{full.applyByRows(psi,y); doNotOptimize(y.dataStorage().data());}),nnz);
     out(c,"eigen_sparse_kron",N,perOp([&]{ye.noalias()+=S*x; doNotOptimize(ye.data());}),nnz);
   }
 }
@@ -385,23 +385,23 @@ void caseD(bool smoke)
       auto id=[&]{return quantumoperator::multidiagonal::identity(n);};
       MultiDiagonal<4> full = j==0 ? A%id()%id()%id() : id()%id()%A%id();
       const auto S=toSparse(full,ext); const double nnz=double(S.nonZeros()); const CVector ref=S*x;
-      const size_t s=psi.strides[j];
+      const size_t s=stridesOf(psi)[j];
 
       // slice offsets over the three dummy axes, in two orders
       std::array<size_t,3> dAx; for (size_t i=0, m=0; i<4; ++i) if (i!=j) dAx[m++]=i;
       std::vector<size_t> sliceIteratorOrder, memoryOrder;
       for (size_t a=0; a<n; ++a) for (size_t b=0; b<n; ++b) for (size_t c=0; c<n; ++c) {
-        sliceIteratorOrder.push_back(a*psi.strides[dAx[0]]+b*psi.strides[dAx[1]]+c*psi.strides[dAx[2]]); // last dummy fastest
-        memoryOrder       .push_back(c*psi.strides[dAx[0]]+b*psi.strides[dAx[1]]+a*psi.strides[dAx[2]]); // first dummy fastest
+        sliceIteratorOrder.push_back(a*stridesOf(psi)[dAx[0]]+b*stridesOf(psi)[dAx[1]]+c*stridesOf(psi)[dAx[2]]); // last dummy fastest
+        memoryOrder       .push_back(c*stridesOf(psi)[dAx[0]]+b*stridesOf(psi)[dAx[1]]+a*stridesOf(psi)[dAx[2]]); // first dummy fastest
       }
 
-      const std::span<const dcomp> xs=psi.dataView; const std::span<dcomp> ys{y.dataStorage()};
+      const std::span<const dcomp> xs{psi.dataStorage()}; const std::span<dcomp> ys{y.dataStorage()};
       const auto library=[&](const std::vector<size_t>& offs){ for (size_t o : offs)
-        A(0.,MultiArrayView<const dcomp,1>{{n},{s},o,xs},MultiArrayView<dcomp,1>{{n},{s},o,ys}); };
+        A.applyToSlice(multiarray::stridedView(xs.data()+o,Extents<1>{n},Extents<1>{s}),multiarray::stridedView(ys.data()+o,Extents<1>{n},Extents<1>{s}),xs.size()); };
       const auto libraryByDiagonals=[&](const std::vector<size_t>& offs){ for (size_t o : offs)
-        A.applyByDiagonals(MultiArrayView<const dcomp,1>{{n},{s},o,xs},MultiArrayView<dcomp,1>{{n},{s},o,ys}); };
+        A.applyByDiagonals(multiarray::stridedView(xs.data()+o,Extents<1>{n},Extents<1>{s}),multiarray::stridedView(ys.data()+o,Extents<1>{n},Extents<1>{s})); };
       const auto libraryByRows=[&](const std::vector<size_t>& offs){ for (size_t o : offs)
-        A.applyByRows(MultiArrayView<const dcomp,1>{{n},{s},o,xs},MultiArrayView<dcomp,1>{{n},{s},o,ys}); };
+        A.applyByRows(multiarray::stridedView(xs.data()+o,Extents<1>{n},Extents<1>{s}),multiarray::stridedView(ys.data()+o,Extents<1>{n},Extents<1>{s})); };
       const auto diagonalwise=[&](const std::vector<size_t>& offs){ for (size_t o : offs) diagonalsSlice(A,n,s,xs.data()+o,ys.data()+o); };
       const auto rowwise=[&](const std::vector<size_t>& offs){ for (size_t o : offs) rowsSlice(ts,ptrdiff_t(n),s,xs.data()+o,ys.data()+o); };
       using SMap=Eigen::Map<const CVector,0,Eigen::InnerStride<>>; using DMap=Eigen::Map<CVector,0,Eigen::InnerStride<>>;
@@ -445,10 +445,10 @@ void caseE(bool smoke)
     zero(y); op.applyByRows(psi,y); check("E library_byRows",toVec(y),ref);
     zero(y); hoisted(op,psi,y); check("E hoisted",toVec(y),ref);
     char c[32]; std::snprintf(c,sizeof c,"E_axis0_%zu",n0);
-    out(c,"library",n0*M,perOp([&]{op(0.,psi,y); doNotOptimize(y.dataView.data());}),nnz);
-    out(c,"library_byDiagonals",n0*M,perOp([&]{op.applyByDiagonals(psi,y); doNotOptimize(y.dataView.data());}),nnz);
-    out(c,"library_byRows",n0*M,perOp([&]{op.applyByRows(psi,y); doNotOptimize(y.dataView.data());}),nnz);
-    out(c,"hoisted",n0*M,perOp([&]{hoisted(op,psi,y); doNotOptimize(y.dataView.data());}),nnz);
+    out(c,"library",n0*M,perOp([&]{op(0.,psi,y); doNotOptimize(y.dataStorage().data());}),nnz);
+    out(c,"library_byDiagonals",n0*M,perOp([&]{op.applyByDiagonals(psi,y); doNotOptimize(y.dataStorage().data());}),nnz);
+    out(c,"library_byRows",n0*M,perOp([&]{op.applyByRows(psi,y); doNotOptimize(y.dataStorage().data());}),nnz);
+    out(c,"hoisted",n0*M,perOp([&]{hoisted(op,psi,y); doNotOptimize(y.dataStorage().data());}),nnz);
     out(c,"eigen_sparse",n0*M,perOp([&]{ye.noalias()+=S*x; doNotOptimize(ye.data());}),nnz);
   }
 }
@@ -464,9 +464,9 @@ void caseF(bool smoke)
       auto A=penta(n); auto psi=randomState<2>(ext); MultiArray<dcomp,2> y{ext,multiarray::zeroInit<dcomp>};
       const auto full=copy(A)%quantumoperator::multidiagonal::identity(S);
       const auto Sp=toSparse(full,ext); const CVector ref=Sp*toVec(psi); const double nnz=double(Sp.nonZeros());
-      const std::span<const dcomp> xs=psi.dataView; const std::span<dcomp> ys{y.dataStorage()};
+      const std::span<const dcomp> xs{psi.dataStorage()}; const std::span<dcomp> ys{y.dataStorage()};
       const auto slices=[&](auto apply){ for (size_t b=0; b<S; ++b)
-        apply(MultiArrayView<const dcomp,1>{{n},{1},b*n,xs},MultiArrayView<dcomp,1>{{n},{1},b*n,ys}); };
+        apply(multiarray::stridedView(xs.data()+b*n,Extents<1>{n},Extents<1>{1}),multiarray::stridedView(ys.data()+b*n,Extents<1>{n},Extents<1>{1})); };
       const auto byDiagonals=[&]{slices([&](auto p, auto q){A.applyByDiagonals(p,q);});};
       const auto byRows=[&]{slices([&](auto p, auto q){A.applyByRows(p,q);});};
       zero(y); byDiagonals(); check("F slices byDiagonals",toVec(y),ref);
@@ -485,8 +485,8 @@ void caseF(bool smoke)
       zero(y); op.applyByDiagonals(psi,y); check("F grid byDiagonals",toVec(y),ref);
       zero(y); op.applyByRows(psi,y); check("F grid byRows",toVec(y),ref);
       char c[32]; std::snprintf(c,sizeof c,"F_grid_%zu",total);
-      out(c,"library_byDiagonals",n0,perOp([&]{op.applyByDiagonals(psi,y); doNotOptimize(y.dataView.data());}),nnz);
-      out(c,"library_byRows",n0,perOp([&]{op.applyByRows(psi,y); doNotOptimize(y.dataView.data());}),nnz);
+      out(c,"library_byDiagonals",n0,perOp([&]{op.applyByDiagonals(psi,y); doNotOptimize(y.dataStorage().data());}),nnz);
+      out(c,"library_byRows",n0,perOp([&]{op.applyByRows(psi,y); doNotOptimize(y.dataStorage().data());}),nnz);
     }
 }
 
@@ -500,14 +500,14 @@ template <size_t R> void scanPlacement(const char* c, const MultiDiagonal<R>& md
   const auto page=[&]{ return std::unique_ptr<dcomp,decltype(&std::free)>{static_cast<dcomp*>(std::aligned_alloc(4096,bytes)),&std::free}; };
   const auto psiBuffer=page(), yBuffer=page();
   const auto psi0=randomState<R>(ext); const auto S=toSparse(md,ext); const CVector ref=S*toVec(psi0); const double nnz=double(S.nonZeros());
-  const MultiArrayView<dcomp,R> y{ext,str,0,std::span<dcomp>{yBuffer.get(),n}};
+  const auto y{multiarray::stridedView(yBuffer.get(),ext,str)};
 
   for (bool byRows : {false,true}) {
     const char* impl = byRows ? "library_byRows" : "library_byDiagonals";
     std::vector<double> t;
     for (size_t shift=0; shift<4096; shift+=smoke ? 1024 : 16) {
-      dcomp* p=psiBuffer.get()+shift/sizeof(dcomp); std::copy_n(psi0.dataView.data(),n,p);
-      const MultiArrayView<const dcomp,R> psi{ext,str,0,std::span<const dcomp>{p,n}};
+      dcomp* p=psiBuffer.get()+shift/sizeof(dcomp); std::copy_n(psi0.dataStorage().data(),n,p);
+      const auto psi{multiarray::stridedView(static_cast<const dcomp*>(p),ext,str)};
       const auto apply=[&]{ if (byRows) md.applyByRows(psi,y); else md.applyByDiagonals(psi,y); };
       std::fill_n(yBuffer.get(),n,dcomp{}); apply();
       check(c,Eigen::Map<const CVector>(yBuffer.get(),Eigen::Index(n)),ref);
@@ -566,11 +566,11 @@ void caseH(bool smoke)
       auto A=penta(n); const auto psi0=randomState<2>(ext);
       const auto full=copy(A)%quantumoperator::multidiagonal::identity(S);
       const auto Sp=toSparse(full,ext); const CVector ref=Sp*toVec(psi0); const double nnz=double(Sp.nonZeros());
-      std::copy_n(psi0.dataView.data(),N,buffer.get()); const std::span<const dcomp> xs{buffer.get(),N};
+      std::copy_n(psi0.dataStorage().data(),N,buffer.get()); const std::span<const dcomp> xs{buffer.get(),N};
       for (ptrdiff_t delta : deltas) {
         const std::span<dcomp> ys{buffer.get()+(ptrdiff_t(P)+delta)/ptrdiff_t(sizeof(dcomp)),N};
         const auto slices=[&](auto apply){ for (size_t b=0; b<S; ++b)
-          apply(MultiArrayView<const dcomp,1>{{n},{1},b*n,xs},MultiArrayView<dcomp,1>{{n},{1},b*n,ys}); };
+          apply(multiarray::stridedView(xs.data()+b*n,Extents<1>{n},Extents<1>{1}),multiarray::stridedView(ys.data()+b*n,Extents<1>{n},Extents<1>{1})); };
         const auto byDiagonals=[&]{slices([&](auto x, auto y){A.applyByDiagonals(x,y);});};
         const auto byRows=[&]{slices([&](auto x, auto y){A.applyByRows(x,y);});};
         const auto validate=[&](const char* what, auto apply){
@@ -608,11 +608,11 @@ void caseI(bool smoke)
 #endif
       std::vector<double> tD, tR;
       for (size_t po : psiOffsets) for (size_t yo : yOffsets) {
-        dcomp* const p=buffer.get()+po/sizeof(dcomp); std::copy_n(psi0.dataView.data(),N,p);
+        dcomp* const p=buffer.get()+po/sizeof(dcomp); std::copy_n(psi0.dataStorage().data(),N,p);
         dcomp* const q=buffer.get()+(span+page+yo)/sizeof(dcomp);
         const std::span<const dcomp> xs{p,N}; const std::span<dcomp> ys{q,N};
         const auto slices=[&](auto apply){ for (size_t b=0; b<S; ++b)
-          apply(MultiArrayView<const dcomp,1>{{n},{1},b*n,xs},MultiArrayView<dcomp,1>{{n},{1},b*n,ys}); };
+          apply(multiarray::stridedView(xs.data()+b*n,Extents<1>{n},Extents<1>{1}),multiarray::stridedView(ys.data()+b*n,Extents<1>{n},Extents<1>{1})); };
         const auto byDiagonals=[&]{slices([&](auto x, auto y){A.applyByDiagonals(x,y);});};
         const auto byRows=[&]{slices([&](auto x, auto y){A.applyByRows(x,y);});};
         const auto validate=[&](const char* what, auto apply){
