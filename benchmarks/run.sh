@@ -42,6 +42,7 @@
 # In file names the colon of a suite's selection is written as a dot: kernels.D-4k-r1.csv.
 #
 # benchmarks/reduce.py turns OUTDIR into tables (medians over the processes, ratios, how well they agree).
+# benchmarks/against.sh sets up a build of another revision and runs a session of this checkout against it.
 # benchmarks/plot.py draws the main suite's figures from it.
 set -euo pipefail
 
