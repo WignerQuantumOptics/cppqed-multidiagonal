@@ -35,6 +35,30 @@ endif()
 # Boost.Hana is header-only and part of the Boost distribution;
 # it is pulled in transitively via Boost::headers.
 
+# mdspan: Mdspan.h takes std::mdspan where the standard library has it together with std::submdspan (C++26), and the
+# Kokkos reference implementation otherwise (Apache-2.0 WITH LLVM-exception, header-only; #19, cppqed#75). Which one
+# is decided per translation unit by feature-test macros, so the Kokkos headers are made available in any case: no
+# compiler this library is built with today has both. Pinned to a full commit SHA; an installed mdspan 5.x is used
+# when found. Offline: FETCHCONTENT_FULLY_DISCONNECTED=ON plus FETCHCONTENT_SOURCE_DIR_MDSPAN.
+#
+# A fetched mdspan brings its own install rules. They are wanted when the library is installed, since its package then
+# depends on an installed mdspan, and not when it is a subproject that installs nothing (MULTIDIAGONAL_INSTALL, below):
+# then they are left out, which FetchContent can do from CMake 3.28 on.
+option(MULTIDIAGONAL_INSTALL "Generate the install rules" ${PROJECT_IS_TOP_LEVEL})
+
+set(MULTIDIAGONAL_MDSPAN_MINIMUM 5.3)
+set(mdspanInstallRules)
+if(NOT MULTIDIAGONAL_INSTALL AND CMAKE_VERSION VERSION_GREATER_EQUAL 3.28)
+  set(mdspanInstallRules EXCLUDE_FROM_ALL)
+endif()
+include(FetchContent)
+FetchContent_Declare(mdspan
+  GIT_REPOSITORY    https://github.com/kokkos/mdspan.git
+  GIT_TAG           e632e5d1b5c312f2c2e4cb222591db6a4f75dc57 # 5.3.0
+  ${mdspanInstallRules}
+  FIND_PACKAGE_ARGS ${MULTIDIAGONAL_MDSPAN_MINIMUM})
+FetchContent_MakeAvailable(mdspan)
+
 # ── Library target (header-only) ────────────────────────────────────────────
 add_library(cppqed-multidiagonal INTERFACE)
 
@@ -55,7 +79,8 @@ target_link_libraries(cppqed-multidiagonal
   INTERFACE
     Boost::headers
     Boost::json
-    Eigen3::Eigen)
+    Eigen3::Eigen
+    mdspan::mdspan)
 
 # ── Tests and benchmarks: only in a top-level build ─────────────────────────
 if(PROJECT_IS_TOP_LEVEL)
@@ -71,9 +96,7 @@ endif()
 
 # ── Install ─────────────────────────────────────────────────────────────────
 # By default only in a top-level build: a project that fetches the library doesn't install it along with itself
-# unless it asks for that (#9)
-option(MULTIDIAGONAL_INSTALL "Generate the install rules" ${PROJECT_IS_TOP_LEVEL})
-
+# unless it asks for that (#9). (The option MULTIDIAGONAL_INSTALL is defined with the dependencies above.)
 if(MULTIDIAGONAL_INSTALL)
   include(GNUInstallDirs)
   include(CMakePackageConfigHelpers)

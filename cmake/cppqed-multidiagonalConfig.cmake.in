@@ -13,6 +13,10 @@ if(Eigen3_VERSION VERSION_LESS @MULTIDIAGONAL_EIGEN_MINIMUM@)
   return()
 endif()
 
+# The Kokkos reference implementation of mdspan, which Mdspan.h includes unless the standard library has std::mdspan
+# with std::submdspan. Fetched with the library, it is installed along with it.
+find_dependency(mdspan @MULTIDIAGONAL_MDSPAN_MINIMUM@)
+
 include("${CMAKE_CURRENT_LIST_DIR}/cppqed-multidiagonalTargets.cmake")
 
 check_required_components(cppqed-multidiagonal)
