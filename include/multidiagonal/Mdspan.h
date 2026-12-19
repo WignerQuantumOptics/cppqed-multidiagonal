@@ -10,7 +10,9 @@
 /// is C++26, and a standard library may have the first without the second. The standard library is therefore taken only
 /// where it has both; otherwise the Kokkos reference implementation (https://github.com/kokkos/mdspan), which has both
 /// from C++17 on. Either way the names are reached as `cppqedutils::mds::mdspan`, `mds::submdspan`, `mds::full_extent`,
-/// `mds::layout_left`, and so on.
+/// `mds::layout_left`, and so on. Slices by index, by `mds::full_extent` and by a pair of indices are spelled the same in
+/// both; the slice with a stride is not (`strided_slice` in the reference implementation 5.3, `extent_slice` and `range_slice`
+/// in libstdc++ 16), so the library and its tests don't use it.
 ///
 /// The two implementations give different types, so all translation units of a program must take the same one. They do
 /// if they are compiled for the same language standard with the same standard library. Define
@@ -26,6 +28,8 @@
 namespace cppqedutils {
 /// @brief The namespace of `mdspan`, `extents`, the layouts and `submdspan`: here the standard library's.
 namespace mds = std;
+/// @brief Whether `mds` is the standard library (`true`) or the Kokkos reference implementation.
+inline constexpr bool mdspanFromStandardLibrary = true;
 } // cppqedutils
 
 #elif __has_include(<mdspan/mdspan.hpp>)
@@ -35,6 +39,8 @@ namespace mds = std;
 namespace cppqedutils {
 /// @brief The namespace of `mdspan`, `extents`, the layouts and `submdspan`: here the Kokkos reference implementation's.
 namespace mds = MDSPAN_IMPL_STANDARD_NAMESPACE;
+/// @brief Whether `mds` is the standard library (`true`) or the Kokkos reference implementation.
+inline constexpr bool mdspanFromStandardLibrary = false;
 } // cppqedutils
 
 #else

@@ -78,6 +78,8 @@ ctest --test-dir build --output-on-failure
   an installed mdspan ≥ 5.3 preferred (`FIND_PACKAGE_ARGS`), target `mdspan::mdspan`. A fetched mdspan is installed
   along with the library (its own install rules), and the package config calls `find_dependency(mdspan)`.
   Offline: `FETCHCONTENT_SOURCE_DIR_MDSPAN`. Bumping the pin: update the SHA and its version comment.
+  The standard is 23 unless `-DCMAKE_CXX_STANDARD` asks for a later one. A top-level configure step reports which
+  mdspan its translation units get (`MULTIDIAGONAL_STD_MDSPAN`).
 - Catch2 (tests only) is pinned to a full commit SHA, and an installed Catch2 3 is used when found (#11).
   Otherwise the configure step downloads it through FetchContent; see the working rules at the end of
   this file. Offline: `FETCHCONTENT_FULLY_DISCONNECTED=ON` plus `FETCHCONTENT_SOURCE_DIR_CATCH2`.
@@ -379,8 +381,16 @@ back (#18) are done (2026-11-07).
    - Names: `mds` for the namespace alias (cppqed#75 said `cppqed::mdspan`, which collides with the class template
      under two `using namespace`s), `extentsOf`/`stridesOf`, `MultiArrayContiguousView`, `view()` next to
      `constView()` and `mutableView()`, `applyToSlice`.
-   - The standard-library branch of `Mdspan.h` is uncompiled. It needs a CI job on a compiler with
-     `std::submdspan`, in C++26 mode (the library sets C++23).
+   - The standard-library branch of `Mdspan.h` is uncompiled. GCC 16.2 has what it needs, in C++26 mode only: on
+     the Zen 2 virtual machine's toolchain `-std=c++26` defines `__cpp_lib_mdspan` as 202406L and
+     `__cpp_lib_submdspan` as 202603L (András, 2026-12-19). Configure with `-DCMAKE_CXX_STANDARD=26`: the configure
+     step says which mdspan the build gets, and a test asserts that the header took the same, so a suite that
+     passes there has compiled that branch. Not built there yet. CI has no such compiler (GCC 14, Clang 18 on
+     libstdc++ 14); with Clang 18 here the C++26 build passes on the Kokkos branch.
+     libstdc++ 16.2's `<mdspan>`, read against what the library and the tests use: the padded layouts that
+     `submdspan` gives for a `layout_left` view convert implicitly to `layout_stride`; `at()` is there from C++26;
+     `v[i,j]` asserts per axis under `_GLIBCXX_ASSERTIONS` only; and the slice with a stride is `extent_slice` or
+     `range_slice`, not Kokkos 5.3's `strided_slice`, so don't use either through `mds::`.
    - Performance: the kernels are unchanged. One local session (2026-12-19: the laptop under WSL2, GCC 13,
      `run.sh` with `main` and the branch interleaved, 4 KB pages, three processes per configuration; the raw
      results are not in the repository) resolves about 10%: the loops that are the same code in both builds

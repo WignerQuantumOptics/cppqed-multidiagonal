@@ -37,6 +37,17 @@ void negate(MultiArrayView<double,2> v)
 } // anonymous
 
 
+TEST_CASE("mdspan comes from where the configure step found that it does", "[multiarray][mdspan]")
+{
+  // The standard library's where it has submdspan under the standard this is compiled for, otherwise Kokkos's. With this,
+  // a suite that passes in a build configured for the standard library's has compiled that branch of Mdspan.h.
+  STATIC_REQUIRE(mdspanFromStandardLibrary == bool(MULTIDIAGONAL_EXPECT_STD_MDSPAN));
+#if MULTIDIAGONAL_EXPECT_STD_MDSPAN
+  STATIC_REQUIRE(std::same_as<MultiArrayView<double,2>, std::mdspan<double, std::dextents<size_t,2>, std::layout_stride>>);
+#endif
+}
+
+
 TEST_CASE("stride convention: axis 0 is fastest (first-index-fastest storage)", "[multiarray]")
 {
   auto m = iota<2>({2,3});

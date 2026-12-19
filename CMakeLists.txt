@@ -12,7 +12,11 @@ project(cppqed-multidiagonal
   HOMEPAGE_URL "https://github.com/WignerQuantumOptics/cppqed-multidiagonal"
   LANGUAGES CXX)
 
-set(CMAKE_CXX_STANDARD 23)
+# C++23 is what the library needs (the compile feature of its target, below). A later standard is taken where it is
+# asked for with -DCMAKE_CXX_STANDARD: with 26, Mdspan.h takes the standard library's mdspan where that has submdspan.
+if(NOT DEFINED CMAKE_CXX_STANDARD)
+  set(CMAKE_CXX_STANDARD 23)
+endif()
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
@@ -84,6 +88,21 @@ target_link_libraries(cppqed-multidiagonal
 
 # ── Tests and benchmarks: only in a top-level build ─────────────────────────
 if(PROJECT_IS_TOP_LEVEL)
+  # Which mdspan this build's translation units get, by the condition of Mdspan.h, under the standard set above. The
+  # tests check that the header decided the same.
+  include(CheckCXXSourceCompiles)
+  check_cxx_source_compiles("
+    #include <version>
+    #if !(defined(__cpp_lib_mdspan) && defined(__cpp_lib_submdspan))
+    #error the standard library has no mdspan with submdspan under this standard
+    #endif
+    int main() {}" MULTIDIAGONAL_STD_MDSPAN)
+  if(MULTIDIAGONAL_STD_MDSPAN)
+    message(STATUS "mdspan: the standard library's (C++${CMAKE_CXX_STANDARD})")
+  else()
+    message(STATUS "mdspan: the Kokkos reference implementation (no std::submdspan in C++${CMAKE_CXX_STANDARD} here)")
+  endif()
+
   include(CTest)                 # defines BUILD_TESTING, default ON
   if(BUILD_TESTING)
     add_subdirectory(tests)
