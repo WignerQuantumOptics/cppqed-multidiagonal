@@ -391,16 +391,28 @@ back (#18) are done (2026-11-07).
      `submdspan` gives for a `layout_left` view convert implicitly to `layout_stride`; `at()` is there from C++26;
      `v[i,j]` asserts per axis under `_GLIBCXX_ASSERTIONS` only; and the slice with a stride is `extent_slice` or
      `range_slice`, not Kokkos 5.3's `strided_slice`, so don't use either through `mds::`.
-   - Performance: the kernels are unchanged. One local session (2026-12-19: the laptop under WSL2, GCC 13,
-     `run.sh` with `main` and the branch interleaved, 4 KB pages, three processes per configuration; the raw
-     results are not in the repository) resolves about 10%: the loops that are the same code in both builds
-     (Eigen, the hand-written ones) move by that much between the two. Within that it saw no difference for
-     whole states, and the branch 10–20% faster on short contiguous slices (case D, `slices3` on axis 0,
-     `applyByDiagonals` on slices of up to 24 amplitudes). A view is smaller now and is made once per slice, which
-     may be why; the cause is not established. **No quiet machine has measured the branch.** The reference
-     machine is switched off (András, 2026-12-19), so the session is to run on the Zen 2 virtual machine:
-     `benchmarks/against.sh --core 10 --pages 4k OUTDIR BUILDDIR origin/main` in the checkout of this branch
-     there. Quote only that session, and name the machine.
+   - Performance: measured on 2026-12-19 on the Zen 2 virtual machine, the reference machine being switched off
+     (`benchmarks/results/2026-12-19-zen2-vm-mdspan`: the branch at 5dbbc6a against `main` at 6a89f4f with
+     `against.sh`, GCC 16.2, 4 KB pages, five processes; every figure in its `AGAINST.md`, branch time over `main`
+     time). The implementations that don't go through the library have a median of 1.000 there, nine in ten of them
+     within 3% of it in the main suite and within 7% in `kernels`. Against that, the library's:
+     - whole states are unchanged: `apply1` from N = 256, `applyJC_modefast`, cases A and B, the grid of case F
+       (medians 0.99–1.01);
+     - an axis 0 of 2, 3 or 4, which is unrolled, is 10%, 24% and 22% faster (case E, both builds of `kernels`), and
+       `applyJC_qbitfast` 4–12% faster in cache;
+     - contiguous slices are 4–26% faster: case D on axis 0, `slices3` on axis 0 (most at n = 16), case F one diagonal
+       at a time up to n = 96; so are the smallest whole arrays (`apply1`: 26% at N = 16, 12% at 64);
+     - strided slices are unchanged within what the session resolves (`slices3` on axis 2: 1.00–1.04, Eigen's term
+       CSR there 1.00–1.03; case D on axis 2 in memory order: 0.96–1.03);
+     - composition at rank 2 is a third faster (`composeJC` 0.62–0.66; rank 1 and construction unchanged);
+     - two things are slower: `picture1`'s `multidiagonal_scalarfreq` by 4–12% from N = 64 on, whose time is mostly
+       the benchmark program's own update loop (application alone, `multidiagonal_static`, is not slower), and
+       `applyByDiagonals` on slices of 256 amplitudes of a state of 2²⁰, by 9% in both builds of `kernels`, with psi
+       and dpsidt at the same distance modulo a page in the two revisions.
+     No cause is established, for the gains or for the losses. One control is unstable there: term CSR in memory
+     order on `D_n30_axis2`, 1.55 with a star, so don't read the branch's case D against term CSR from this session.
+     A session on the laptop before it (three processes, resolving about 10%; not in the repository) pointed the
+     same way. Name the machine with any of these figures; the reference machine hasn't measured the branch.
    - The paper describes the library's own views (#14). A merge changes what it has to say about them.
    **Do not start another migration step (C++QED's side, GPUs) unasked.**
    GPUs: a prospect too (András, 2026-11-08, #29; the paper's outlook). It would need application over a

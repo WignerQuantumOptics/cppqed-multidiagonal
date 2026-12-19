@@ -1,0 +1,14 @@
+[0/1] Re-running CMake...
+-- Detected support for C++26 standard
+-- Performing Test MULTIDIAGONAL_STD_MDSPAN
+-- Performing Test MULTIDIAGONAL_STD_MDSPAN - Failed
+-- mdspan: the Kokkos reference implementation (no std::submdspan in C++23 here)
+-- Configuring done (0.3s)
+-- Generating done (0.0s)
+-- Build files have been written to: /home/ubuntu/build-release
+[1/6] Building CXX object benchmarks/CMakeFiles/cppqed-multidiagonal-kernels-cxlr.dir/kernels.cc.o
+[2/6] Linking CXX executable benchmarks/cppqed-multidiagonal-kernels-cxlr
+[3/6] Building CXX object benchmarks/CMakeFiles/cppqed-multidiagonal-benchmarks.dir/benchmarkMultiDiagonal.cc.o
+[4/6] Linking CXX executable benchmarks/cppqed-multidiagonal-benchmarks
+[5/6] Building CXX object benchmarks/CMakeFiles/cppqed-multidiagonal-kernels.dir/kernels.cc.o
+[6/6] Linking CXX executable benchmarks/cppqed-multidiagonal-kernels
