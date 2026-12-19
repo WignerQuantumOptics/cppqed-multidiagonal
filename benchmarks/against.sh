@@ -79,7 +79,7 @@ fi
 
 arguments=(-G "$(cacheValue CMAKE_GENERATOR)" -DBUILD_TESTING=OFF)
 for name in CMAKE_BUILD_TYPE CMAKE_CXX_COMPILER CMAKE_CXX_FLAGS CMAKE_CXX_FLAGS_RELEASE CMAKE_EXE_LINKER_FLAGS \
-            CMAKE_PREFIX_PATH MULTIDIAGONAL_BENCHMARK_NATIVE FETCHCONTENT_FULLY_DISCONNECTED; do
+            CMAKE_BUILD_RPATH CMAKE_PREFIX_PATH MULTIDIAGONAL_BENCHMARK_NATIVE FETCHCONTENT_FULLY_DISCONNECTED; do
   value=$(cacheValue "$name"); [[ -z $value ]] || arguments+=("-D$name=$value")
 done
 # where BUILDDIR found its packages: the <package>_DIR entries of type PATH (those of fetched packages are of
