@@ -10,12 +10,19 @@ and test coverage matter more than feature growth.
 
 Released as v0.6.0. No DOI yet. License: BSL-1.0.
 
+**This is the branch `mdspan`: a draft of the migration of the views to `std::mdspan` (#19, 2026-12-19).** `main` and
+the releases have the library's own `MultiArrayView`, and that is what the paper describes (#14). The branch breaks
+the API that C++QED uses, so C++QED cannot pin it before its own side is ported (cppqed#76–#78). What the draft
+leaves open is listed under "Open items", point 2. Until András decides, don't merge it and don't release from it.
+
 ## Layout
 
 ```
 include/multidiagonal/
   Traits.h            FWD, Hana/JSON setup, passByValue_v, ReferenceMF/ConstReferenceMF
-  MultiArray.h        rank-R strided array: MultiArrayView (non-owning), MultiArray (owning, move-only)
+  Mdspan.h            the namespace alias mds: std where it has mdspan and submdspan, otherwise Kokkos
+  MultiArray.h        MultiArray (owning, move-only); the views are aliases of mds::mdspan:
+                      MultiArrayView (layout_stride), MultiArrayContiguousView (layout_left)
   MultiArrayComplex.h dcomp specializations, textbookProduct, directProduct, twoTimesRealPartOf…, Eigen interop
   MultiDiagonal.h     the operator algebra, including identity() and composition
 tests/                Catch2 v3 suites: testMultiArray, testMultiArrayComplex, testMultiDiagonal
@@ -35,8 +42,8 @@ Doxyfile              API docs; README.md is the main page, read through doxygen
   The prefix keeps `Traits.h` from colliding with C++QED's own. Within the library the
   headers include each other with quotes, which resolve to the sibling file first.
 - There is no `SliceIterator.h` here. It exists only in C++QED (`CPPQEDutils/`), and
-  where it should live is an open decision (cppqed C-04). `MultiArray.h:55` still refers
-  to it.
+  where it should live is an open decision (cppqed C-04). The doc comment of `incrementMultiIndex`
+  in `MultiArray.h` still refers to it.
 
 The library is header-only and exposed as an INTERFACE target `cppqed::multidiagonal`.
 Do not add translation units. Everything defined at namespace scope in a header must be
@@ -61,8 +68,15 @@ ctest --test-dir build --output-on-failure
   job: `tests/consumer` is a separate CMake project that uses the library via
   `find_package` after install and via FetchContent at the pushed SHA. Runners are pinned
   to `ubuntu-24.04` and actions to commit SHAs.
-- C++23 is required (`0uz` literals, `std::ranges::fold_left`), which means roughly
-  GCC ≥ 13 or Clang ≥ 17.
+- C++23 is required (`0uz` literals, `std::ranges::fold_left`, the multidimensional subscript `m[i,j]`), which
+  means roughly GCC ≥ 13 or Clang ≥ 17.
+- mdspan: `Mdspan.h` takes the standard library's only where it has `std::submdspan` too (C++26), and the Kokkos
+  reference implementation otherwise (kokkos/mdspan, Apache-2.0 WITH LLVM-exception, header-only). No compiler here or
+  in CI has `std::submdspan` (GCC 13 and 14, Clang 18 with libstdc++), so **only the Kokkos branch of `Mdspan.h` has
+  ever been compiled**. CMake makes the Kokkos headers available in any case: pinned to the commit of release 5.3.0,
+  an installed mdspan ≥ 5.3 preferred (`FIND_PACKAGE_ARGS`), target `mdspan::mdspan`. A fetched mdspan is installed
+  along with the library (its own install rules), and the package config calls `find_dependency(mdspan)`.
+  Offline: `FETCHCONTENT_SOURCE_DIR_MDSPAN`. Bumping the pin: update the SHA and its version comment.
 - Catch2 (tests only) is pinned to a full commit SHA, and an installed Catch2 3 is used when found (#11).
   Otherwise the configure step downloads it through FetchContent; see the working rules at the end of
   this file. Offline: `FETCHCONTENT_FULLY_DISCONNECTED=ON` plus `FETCHCONTENT_SOURCE_DIR_CATCH2`.
@@ -97,6 +111,9 @@ ctest --test-dir build --output-on-failure
   conjugated operator in the suite genuinely complex.
 - Application `y += A ψ` has accumulate semantics. Callers in C++QED apply H/i; the
   library does not care about that convention.
+  - `operator()(t,psi,dpsidt)` takes the views for whole states. `applyToSlice(psi,dpsidt,stateSize)` is for slices of
+    a state of `stateSize` amplitudes: the choice of the loop shape depends on that size (#27), and an `mdspan` doesn't
+    know it.
 - **No frequency or interaction-picture information lives here.** This is a decided
   design boundary, recorded for the paper. Phase tabulation, i.e. a `(coefficients,
   frequencies)` pair of MultiDiagonals, belongs to C++QED proper. Do not add it to this
@@ -109,22 +126,48 @@ ctest --test-dir build --output-on-failure
 - Rank-1 construction from raw storage goes through `multiarray::fromStorage`. The vector
   constructor was removed to fix an ambiguity (finding F9).
 
-## MultiArray facts that are easy to get wrong
+## MultiArray and mdspan facts that are easy to get wrong
 
 - Memory layout:
-  - `calculateStrides` gives axis 0 stride 1, i.e. first index fastest (`layout_left`).
-    Don't change it: the layout underpins the leading-dimension performance argument and
-    a possible mdspan layout policy.
+  - Owning arrays are stored first index fastest: `layout_left`, which `calculateStrides` reproduces (axis 0 has
+    stride 1). Don't change it: the layout underpins the leading-dimension performance argument.
   - `incrementMultiIndex` iterates in the opposite order, last index fastest. Both
     docstrings say so (#13).
-- Views (`MultiArrayView`, `MultiArrayConstView`) are passed by value, like `std::span`.
-  `MultiArray` owns its data and is move-only. `passByValue_v<T>` encodes this split.
+- The views are `mds::mdspan`s with dynamic extents of index type `size_t` and the default accessor, used through
+  aliases, with no wrapper class:
+  - `MultiArrayView<T,RANK>` (`layout_stride`) is the parameter type of everything that takes a view of a state.
+    `MultiArrayConstView<T,RANK>` is `MultiArrayView<const T,RANK>`.
+  - `MultiArrayContiguousView<T,RANK>` (`layout_left`) is what `MultiArray::view()` gives. It converts implicitly to
+    `MultiArrayView`, and so does every result of `mds::submdspan`; not the other way round.
+  - They are passed by value. `MultiArray` owns its data and is move-only. `passByValue_v<T>` encodes this split.
+- **`RANK` cannot be deduced from `MultiArrayView<T,RANK>`**: `mds::dextents<size_t,RANK>` is an alias through a nested
+  type, a non-deduced context, in Kokkos, libstdc++ and libc++ alike.
+  - A function template over views of any rank takes `multi_array_view auto` (any `mdspan`), or `mds::mdspan<T,E,L>`
+    with `E` and `L` deduced; the rank is `E::rank()`. `extentsOf` and `stridesOf` give `Extents<RANK>` arrays.
+  - Such a template doesn't take an owning array (no conversion during deduction): pass `ma.view()`.
+  - Where the rank comes from elsewhere (a class template's parameter, as in `MultiDiagonal<RANK>::operator()`, or
+    another argument), the alias works as a parameter type, and arguments convert.
+- A view holds a pointer to its element of all-zero indices (`data_handle()`), its extents and its strides. It has
+  **no offset and no span of the whole storage**:
+  - `applyToSlice` therefore takes the size of the state as an argument (see "Core representation").
+  - `checkContiguous` can only compare the strides with those of `layout_left`. A contiguous block of a larger array
+    passes, which it didn't with the own views; that is correct for what the callers do.
 - `hermitianConjugateSelf` and `twoTimesRealPartOfSelf` take views, because C++QED's
-  master equation has its ODE derivative only as a view. They address the flat storage,
-  so the view must be full and contiguous; `checkContiguous` enforces this in Debug (#8).
-- Beware dangling `dataView`/iterators whenever storage is reallocated (finding F3 was
-  `load()`). `std::vector` move preserves the buffer, but reallocation does not.
-- `Placeholder` slicing exists only for RANK==2.
+  master equation has its ODE derivative only as a view. They address the elements through `data_handle()`,
+  so the view must be contiguous, first index fastest. A `layout_left` view is by its type; for any other,
+  `checkContiguous` enforces it in Debug (#8).
+- Bounds: `MultiArray::operator[]` checks in Debug and throws `std::range_error`, as before. A view's `v[i,j]` is the
+  `mdspan`'s own and is **not checked** (Kokkos 5.3 doesn't check it in any build); `v.at(i,j)` checks in every
+  build and throws `std::out_of_range`. An accessor policy cannot give the per-axis check: it sees only the flat
+  offset.
+- `MultiArray` holds no view of itself; `view()` makes one per call. So nothing needs re-seating after a move or a
+  `load()` (finding F3 can't recur), and a view dangles when the storage is reallocated, like any pointer into a
+  `std::vector`.
+- `layout_stride` requires positive strides. An owning array with a zero extent on an axis before the last has
+  `layout_left` strides of zero after it; converting its view to `MultiArrayView` is formally outside the
+  precondition. Kokkos 5.3 carries the zero strides over without complaint, a hardened standard library may not.
+  The library itself never converts a diagonal (the only arrays that can be empty) to a strided view.
+- Slices come from `mds::submdspan` at any rank. The rank-2 `Placeholder` is gone.
 
 ## Testing conventions
 
@@ -229,11 +272,12 @@ ctest --test-dir build --output-on-failure
       listed along the outer axes and summed along axis 0 before one store, up to six per
       store (eight spill registers). The rows at either end of axis 0 are summed one by
       one, a fixed cost per row of axis 0.
-    - `operator()` takes `applyByDiagonals` for an axis 0 of up to four, and for views
+    - `applyToSlice` takes `applyByDiagonals` for an axis 0 of up to four, and for views
       contiguous along axis 0 that are small (≤ 128 amplitudes), or fit in the last-level
       cache (≤ 2¹⁸) with an axis 0 shorter than 32, or (since 2026-11-07, #27) are slices of
-      ≤ 512 amplitudes whose storage (`dataView`, the whole state) holds ≥ 2¹⁸ amplitudes;
-      `applyByRows` otherwise. The bounds are the measured crossovers (cases F and I, the
+      ≤ 512 amplitudes of a state (its `stateSize` argument) of ≥ 2¹⁸ amplitudes;
+      `applyByRows` otherwise. `operator()` is `applyToSlice` with the view's own size, for which the
+      last clause never holds. The bounds are the measured crossovers (cases F and I, the
       latter as medians over 15 placements within a page); re-measure before changing them.
       Out of cache the row shape on contiguous slices of a few hundred amplitudes depends on
       the placement within a page by up to 2.6× (prefetch coverage); one diagonal at a time
@@ -310,8 +354,35 @@ back (#18) are done (2026-11-07).
    re-measurement are done.)
 2. `std::mdspan`: decided (András, 2026-11-07, #14; C++QED side cppqed#74). The paper describes the
    current `MultiArray`/`MultiArrayView` architecture, and `std::mdspan` is a prospect for its outlook.
-   The prototype (#19) and C++QED's epic (cppqed#20, #75–#78) stay open as prospects, unscheduled.
-   **Do not start a migration unasked.**
+   C++QED's epic (cppqed#20, #75–#78) stays open as a prospect, unscheduled.
+   The prototype (#19) is drafted on this branch (András asked for it on 2026-12-19): the views are `mdspan`s, the
+   tests and benchmarks are ported, and everything passes locally (GCC 13 and Clang 18, Debug and Release,
+   ASan+UBSan, both ways of consuming the library). **Whether and when it is merged is András's decision; it reverses
+   nothing of #14 by itself.** Open before a merge:
+   - C++QED's side (cppqed#76–#78): `SliceIterator`, `Broadcaster`, `StateVector`, `DensityOperator` and the
+     subsystems use `.extents`, `.strides`, `.offset`, `.dataView` and `operator()`. Nothing there is ported, so
+     its pin must stay on `main`.
+   - The size of the state for slices (#27): `applyToSlice(psi,dpsidt,stateSize)` is the draft's answer. C++QED's
+     Hamiltonians are called as `(t,psi,dpsidt)`, so its `Broadcaster` would have to know that it holds a
+     `MultiDiagonal`, or the rule would have to move. Undecided.
+   - Debug bounds checks on views: gone (`v[i,j]` is unchecked). cppqed#76 planned a checking accessor policy, which
+     can check the flat offset only. A checked subscript in Debug would be a free function calling `v.at(...)`, or
+     every Debug build defines a hardening macro of the implementation. Undecided.
+   - Names: `mds` for the namespace alias (cppqed#75 said `cppqed::mdspan`, which collides with the class template
+     under two `using namespace`s), `extentsOf`/`stridesOf`, `MultiArrayContiguousView`, `view()` next to
+     `constView()` and `mutableView()`, `applyToSlice`.
+   - The standard-library branch of `Mdspan.h` is uncompiled. It needs a CI job on a compiler with
+     `std::submdspan`, in C++26 mode (the library sets C++23).
+   - Performance: the kernels are unchanged. One local session (2026-12-19: the laptop under WSL2, GCC 13,
+     `run.sh` with `main` and the branch interleaved, 4 KB pages, three processes per configuration; the raw
+     results are not in the repository) resolves about 10%: the loops that are the same code in both builds
+     (Eigen, the hand-written ones) move by that much between the two. Within that it saw no difference for
+     whole states, and the branch 10–20% faster on short contiguous slices (case D, `slices3` on axis 0,
+     `applyByDiagonals` on slices of up to 24 amplitudes). A view is smaller now and is made once per slice, which
+     may be why; the cause is not established. **The reference machine hasn't measured the branch.** Run
+     `benchmarks/run.sh` there against `main` before a merge, and quote only that.
+   - The paper describes the library's own views (#14). A merge changes what it has to say about them.
+   **Do not start another migration step (C++QED's side, GPUs) unasked.**
    GPUs: a prospect too (András, 2026-11-08, #29; the paper's outlook). It would need application over a
    batch of slices in one call (also the CPU's "blocked" gain) and device storage and kernels (Kokkos, or
    offloaded standard parallel algorithms, prepared by `std::mdspan` views). **Don't start it unasked.**
