@@ -29,7 +29,8 @@
 # those, one process per build. So the builds alternate, and a drift of the machine during the session
 # reaches all of them alike.
 #
-# It refuses to start while another benchmark or a build runs on the machine.
+# It refuses to start while another benchmark or a build runs on the machine, and if an executable cannot find its
+# shared libraries (LD_LIBRARY_PATH for a toolchain under a prefix of its own).
 #
 # Output:
 #   OUTDIR/machine.txt                       the machine and its state at the start and at the end
@@ -42,6 +43,7 @@
 # In file names the colon of a suite's selection is written as a dot: kernels.D-4k-r1.csv.
 #
 # benchmarks/reduce.py turns OUTDIR into tables (medians over the processes, ratios, how well they agree).
+# benchmarks/against.sh sets up a build of another revision and runs a session of this checkout against it.
 # benchmarks/plot.py draws the main suite's figures from it.
 set -euo pipefail
 
@@ -121,7 +123,16 @@ for label in "${labels[@]}"; do
   dir=${dirOf[$label]}; mkdir -p "$out/$label"
   echo "building $label: ${!needed[*]}" >&2
   cmake --build "$dir" --target "${!needed[@]}" > "$out/$label/build.log" 2>&1 || die "the build of $label failed, see $out/$label/build.log"
-  for exe in "${!needed[@]}"; do [[ -x $dir/benchmarks/$exe ]] || die "$dir/benchmarks/$exe is missing after the build"; done
+  for exe in "${!needed[@]}"; do
+    [[ -x $dir/benchmarks/$exe ]] || die "$dir/benchmarks/$exe is missing after the build"
+    # An executable that the loader cannot start would fail every process of the session at once. It happened with a
+    # compiler and Boost installed under one prefix of their own: the executables had no run path to it.
+    if missing=$(ldd "$dir/benchmarks/$exe" 2>/dev/null | grep 'not found'); then
+      die "$dir/benchmarks/$exe cannot start: shared libraries not found"$'\n'"$missing"$'\n'\
+"Nothing was measured. Put their directories into LD_LIBRARY_PATH (for a toolchain under a prefix: its lib and lib64),"\
+" and start again with an OUTDIR that doesn't exist yet."
+    fi
+  done
 done
 
 # ── the record of the machine and of the builds ─────────────────────────────

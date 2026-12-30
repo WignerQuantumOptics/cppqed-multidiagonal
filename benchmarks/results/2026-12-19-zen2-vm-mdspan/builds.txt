@@ -1,0 +1,20 @@
+[main]
+build directory:  /home/ubuntu/build-release-main
+source:           /home/ubuntu/build-release-main-src
+revision:         6a89f4f417b86c3d155d4aa87e6fcbda3a445f53
+build type:       Release
+compiler:         /home/ubuntu/opt/toolchain/bin/g++: g++ (GCC) 16.2.0
+CMAKE_CXX_FLAGS:  
+-march=native:    ON
+Eigen:            5.0.1 (/home/ubuntu/opt/toolchain/share/eigen3/cmake)
+
+[mdspan]
+build directory:  /home/ubuntu/build-release
+source:           /home/ubuntu/cppqed-multidiagonal
+revision:         5dbbc6a5768cf1b03d227cd8f40db7c342c394ca
+build type:       Release
+compiler:         /home/ubuntu/opt/toolchain/bin/g++: g++ (GCC) 16.2.0
+CMAKE_CXX_FLAGS:  
+-march=native:    ON
+Eigen:            5.0.1 (/home/ubuntu/opt/toolchain/share/eigen3/cmake)
+

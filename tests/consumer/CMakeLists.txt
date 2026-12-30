@@ -14,7 +14,9 @@ endif()
 
 project(cppqed-multidiagonal-consumer LANGUAGES CXX)
 
-set(CMAKE_CXX_STANDARD 23)
+if(NOT DEFINED CMAKE_CXX_STANDARD)   # a later one with -DCMAKE_CXX_STANDARD, as for the library
+  set(CMAKE_CXX_STANDARD 23)
+endif()
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 

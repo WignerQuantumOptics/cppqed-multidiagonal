@@ -54,6 +54,12 @@ jobs:
           benchmarks/reduce.py report "$RUNNER_TEMP/session" > /dev/null
           benchmarks/reduce.py ratios ci="$RUNNER_TEMP/session":4k > /dev/null
 
+      # a session of this checkout against another revision, and the two builds against each other; here against
+      # itself, which tests the script
+      - name: Benchmark comparison smoke run
+        if: matrix.build_type == 'Release' && matrix.compiler == 'g++-14'
+        run: benchmarks/against.sh --no-pin --smoke --rounds 1 "$RUNNER_TEMP/against" build HEAD
+
       # the tables of benchmarks/performance.md against the raw results in benchmarks/results
       - name: Tables of the performance page
         if: matrix.build_type == 'Release' && matrix.compiler == 'g++-14'

@@ -82,18 +82,28 @@ struct MultiDiagonal
 
   Diagonals diagonals;
 
-  /// @brief Accumulates the operator's action on @p psi into @p dpsidt: `dpsidt(k+o⁻) += diag(k) * psi(k+o⁺)`
+  /// @brief Accumulates the operator's action on @p psi into @p dpsidt: `dpsidt[k+o⁻] += diag[k] * psi[k+o⁺]`
   /// for each diagonal and each entry `k`, with no factor \f$1/i\f$ (see the operator conventions above).
   /// Per axis, rows run in \f$[o^-,D-o^+)\f$ and columns in \f$[o^+,D-o^-)\f$.
   ///
-  /// The views may be strided and offset, e.g. slices of a larger state, each with its own strides.
+  /// The views may be strided, e.g. slices of a larger state, each with its own strides. Whatever converts to the
+  /// parameter types does: owning arrays, their contiguous views, and what `mds::submdspan` gives.
   /// **@p psi and @p dpsidt must not overlap.**
+  ///
+  /// Chooses between two loop shapes as `applyToSlice` does for views that are whole states. A view doesn't know
+  /// whether it is a slice of a larger state, so whoever applies an operator slice by slice calls `applyToSlice`.
+  void operator () (double, MultiArrayConstView<dcomp,RANK> psi, MultiArrayView<dcomp,RANK> dpsidt) const
+  {
+    applyToSlice(psi,dpsidt,dpsidt.size());
+  }
+
+  /// @brief Application to views that are slices of a state of @p stateSize amplitudes. Same contract as `operator()`.
   ///
   /// Chooses between two loop shapes, which give the same result up to rounding:
   /// - `applyByDiagonals`, one diagonal at a time, for an axis 0 of up to four elements (e.g. a qubit), and for views
   ///   contiguous along axis 0 that are either small (up to 128 amplitudes, e.g. C++QED's slices of a single mode),
   ///   or fit in a last-level cache (up to 2¹⁸ amplitudes) with an axis 0 shorter than 32, or are slices of up to 512
-  ///   amplitudes of a state that does not fit in cache (storage, `dataView`, of at least 2¹⁸ amplitudes);
+  ///   amplitudes of a state that does not fit in cache (@p stateSize of at least 2¹⁸ amplitudes);
   /// - `applyByRows`, the diagonals of a row summed before one store, otherwise: for long axes, for operands larger than
   ///   cache, and for views strided along axis 0.
   ///
@@ -102,12 +112,11 @@ struct MultiDiagonal
   /// within their pages, by up to 2.6×, which the other's doesn't (#27). The bounds are where the two cross over on the
   /// reference machine, as medians over placements.
   /// @see @ref md_benchmarks_2performance "Performance of MultiDiagonal" for what the two shapes cost and why.
-  void operator () (double, MultiArrayConstView<dcomp,RANK> psi, MultiArrayView<dcomp,RANK> dpsidt) const
+  void applyToSlice(MultiArrayConstView<dcomp,RANK> psi, MultiArrayView<dcomp,RANK> dpsidt, size_t stateSize) const
   {
-    const size_t length0{dpsidt.extents[0]}, size{multiarray::calculateExtent(dpsidt.extents)},
-                 storage{std::max(psi.dataView.size(),dpsidt.dataView.size())};
-    if (length0<=4 || (psi.strides[0]==1 && dpsidt.strides[0]==1 &&
-                       (size<=128 || (length0<32 && size<=(1uz<<18)) || (size<=512 && storage>=(1uz<<18)))))
+    const size_t length0{dpsidt.extent(0)}, size{dpsidt.size()};
+    if (length0<=4 || (psi.stride(0)==1 && dpsidt.stride(0)==1 &&
+                       (size<=128 || (length0<32 && size<=(1uz<<18)) || (size<=512 && stateSize>=(1uz<<18)))))
       applyByDiagonals(psi,dpsidt);
     else applyByRows(psi,dpsidt);
   }
@@ -126,15 +135,18 @@ struct MultiDiagonal
   {
     if (!checkApplication(psi,dpsidt)) return;
 
-    const size_t strideRows0{dpsidt.strides[0]}, strideCols0{psi.strides[0]};
+    const Extents<RANK> stridesRows{stridesOf(dpsidt)}, stridesCols{stridesOf(psi)};
+    const size_t strideRows0{stridesRows[0]}, strideCols0{stridesCols[0]};
 
     for (const auto& [offsets,diag] : diagonals) {
 
-      if (diag.dataView.empty()) continue; // |o|=D on some axis: a structural zero
+      if (!diag.size()) continue; // |o|=D on some axis: a structural zero
+
+      const Extents<RANK> extents{extentsOf(diag)};
 
       // first row o⁻ in dpsidt, first column o⁺ in psi
-      dcomp* rows{dpsidt.dataView.data()+dpsidt.offset}; const dcomp* cols{psi.dataView.data()+psi.offset};
-      for (auto&& [o,sR,sC] : std::views::zip(offsets,dpsidt.strides,psi.strides)) {
+      dcomp* rows{dpsidt.data_handle()}; const dcomp* cols{psi.data_handle()};
+      for (auto&& [o,sR,sC] : std::views::zip(offsets,stridesRows,stridesCols)) {
         if (o<0) rows+=sR*size_t(-o); else cols+=sC*size_t(o);
       }
 
@@ -146,7 +158,7 @@ struct MultiDiagonal
       {
         using namespace hana::literals;
         if constexpr (n!=0_c) {
-          const size_t extent{diag.extents[n]}, sR{dpsidt.strides[n]}, sC{psi.strides[n]};
+          const size_t extent{extents[n]}, sR{stridesRows[n]}, sC{stridesCols[n]};
           for (size_t k=0; k<extent; ++k) d=self(n-1_c,self,len0,r+k*sR,c+k*sC,d);
           return d;
         }
@@ -158,7 +170,7 @@ struct MultiDiagonal
             return d+decltype(len0)::value;
           }
           else {
-            const size_t len{diag.extents[0]};
+            const size_t len{extents[0]};
             if (sR==1 && sC==1) for (size_t k=0; k<len; ++k) r[k]+=textbookProduct(d[k],c[k]);
             else for (size_t k=0; k<len; ++k) multiplyAdd(k);
             return d+len;
@@ -166,11 +178,11 @@ struct MultiDiagonal
         }
       };
 
-      const auto run=[&] (auto len0) {loop(hana::llong_c<RANK-1>,loop,len0,rows,cols,diag.dataView.data());};
+      const auto run=[&] (auto len0) {loop(hana::llong_c<RANK-1>,loop,len0,rows,cols,diag.dataStorage().data());};
 
       // A short axis 0 is unrolled at compile time: a vectorized loop over a few elements costs more than it saves.
       // Up to four is where the two cross over (benchmarks/kernels.cc, case E).
-      switch (diag.extents[0]) {
+      switch (extents[0]) {
         case 1:  run(hana::size_c<1>); break;
         case 2:  run(hana::size_c<2>); break;
         case 3:  run(hana::size_c<3>); break;
@@ -198,6 +210,8 @@ struct MultiDiagonal
   {
     if (!checkApplication(psi,dpsidt)) return;
 
+    const Extents<RANK> extentsRows{extentsOf(dpsidt)}, stridesRows{stridesOf(dpsidt)}, stridesCols{stridesOf(psi)};
+
     struct Tap {Offsets o; Extents<RANK> strides;}; // a diagonal: its offsets, and its strides in storage
     std::array<Tap,maxListed> taps;
 
@@ -208,7 +222,7 @@ struct MultiDiagonal
     const auto loop=[&] (auto n, const auto& self, const Listed& listed, dcomp* r) -> void
     {
       using namespace hana::literals;
-      const size_t extent{dpsidt.extents[n]}, sR{dpsidt.strides[n]}, sC{psi.strides[n]};
+      const size_t extent{extentsRows[n]}, sR{stridesRows[n]}, sC{stridesCols[n]};
       const auto bounds=[&] (size_t i) {const ptrdiff_t o{taps[listed.tap[i]].o[n]}; return std::pair{size_t(o<0 ? -o : 0),size_t(o>0 ? o : 0)};};
 
       if constexpr (n!=0_c) for (size_t k=0; k<extent; ++k) { // row k along axis n: entry k-o⁻ of each diagonal with k ∈ [o⁻,D-o⁺)
@@ -248,12 +262,12 @@ struct MultiDiagonal
 
     for (auto diag=diagonals.begin(); diag!=diagonals.end(); ) {
       Listed all{};
-      for (; diag!=diagonals.end() && all.size<maxListed; ++diag) if (!diag->second.dataView.empty()) {
-        taps[all.size]={diag->first,diag->second.strides};
-        all.tap[all.size]=all.size; all.d[all.size]=diag->second.dataView.data(); all.c[all.size]=psi.dataView.data()+psi.offset;
+      for (; diag!=diagonals.end() && all.size<maxListed; ++diag) if (diag->second.size()) {
+        taps[all.size]={diag->first,stridesOf(diag->second)};
+        all.tap[all.size]=all.size; all.d[all.size]=diag->second.dataStorage().data(); all.c[all.size]=psi.data_handle();
         ++all.size;
       }
-      if (all.size) loop(hana::llong_c<RANK-1>,loop,all,dpsidt.dataView.data()+dpsidt.offset);
+      if (all.size) loop(hana::llong_c<RANK-1>,loop,all,dpsidt.data_handle());
     }
   }
 
@@ -265,8 +279,8 @@ private:
   {
     if (diagonals.empty()) return false;
 #ifndef NDEBUG
-    if (psi.extents != calculateAndCheckDimensions(*this)) throw std::runtime_error("Mismatch between StateVector and MultiDiagonal dimensions");
-    checkExtents(psi,MultiArrayConstView<dcomp,RANK>{dpsidt},"MultiDiagonal application");
+    if (extentsOf(psi) != calculateAndCheckDimensions(*this)) throw std::runtime_error("Mismatch between StateVector and MultiDiagonal dimensions");
+    checkExtents(psi,dpsidt,"MultiDiagonal application");
 #else
     (void)psi; (void)dpsidt;
 #endif // NDEBUG
@@ -387,7 +401,7 @@ public:
     if (md.diagonals.empty()) return {};
 
     auto impliedDimensions = [] (const auto& kv) -> Dimensions {
-      auto res{kv.second.extents};
+      auto res{extentsOf(kv.second)};
       for (auto&& [v,o] : std::views::zip(res,kv.first)) v += size_t(o<0 ? -o : o);
       return res;
     };
@@ -495,7 +509,7 @@ MultiDiagonal<RANK> operator*(const MultiDiagonal<RANK>& a, const MultiDiagonal<
         kA[i]=size_t(ptrdiff_t(kRes[i])+iA[i]);
         kB[i]=size_t(ptrdiff_t(kRes[i])+iB[i]);
       }
-      resDiag(kRes) += diagA(kA)*diagB(kB);
+      resDiag[kRes] += diagA[kA]*diagB[kB];
     }
   }
 

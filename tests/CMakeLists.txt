@@ -26,6 +26,10 @@ target_link_libraries(cppqed-multidiagonal-tests PRIVATE
 target_compile_options(cppqed-multidiagonal-tests PRIVATE
   $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic>)
 
+# which mdspan the configure step found that Mdspan.h takes (the top-level CMakeLists.txt)
+target_compile_definitions(cppqed-multidiagonal-tests PRIVATE
+  MULTIDIAGONAL_EXPECT_STD_MDSPAN=$<BOOL:${MULTIDIAGONAL_STD_MDSPAN}>)
+
 # Recent Clang (23, not 18) warns under -Wpedantic that __COUNTER__, which every Catch2 TEST_CASE expands, is a C2y
 # extension; with warnings as errors that stops the build (#24). The test sources don't use C2y otherwise. Compilers
 # without the warning (GCC, older Clang) reject the flag, and the check leaves it out for them.
