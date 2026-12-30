@@ -10,10 +10,17 @@ and test coverage matter more than feature growth.
 
 Released as v0.6.0. No DOI yet. License: BSL-1.0.
 
-**This is the branch `mdspan`: a draft of the migration of the views to `std::mdspan` (#19, 2026-12-19).** `main` and
-the releases have the library's own `MultiArrayView`, and that is what the paper describes (#14). The branch breaks
-the API that C++QED uses, so C++QED cannot pin it before its own side is ported (cppqed#76–#78). What the draft
-leaves open is listed under "Open items", point 2. Until András decides, don't merge it and don't release from it.
+**This is the branch `mdspan`: the migration of the views to `std::mdspan` (#19), with a pull request to `main`.**
+Decided by András on 2026-12-30, reversing #14:
+- **Paper 1 describes this version.** `main` and the releases up to v0.6.0 have the library's own `MultiArrayView`.
+- **C++26 is not required.** The library stays a C++23 library. `mdspan` is the Kokkos reference implementation's
+  unless the standard library has it together with `submdspan`.
+- **Static dimensions are a possibility, not a feature.** An `mdspan` can carry the extent of an axis in its type, and
+  the library accepts such views (tested). The paper mentions that much, with the caveat that it is not expected to
+  change the kernels. No kernel that uses static extents, and no dimensions in the type of `MultiDiagonal`.
+
+The branch breaks the API that C++QED uses, so C++QED cannot pin it before its own side is ported (cppqed#76–#78).
+What is open before the merge is listed under "Open items", point 2. Don't merge or release before András says so.
 
 ## Layout
 
@@ -171,6 +178,17 @@ ctest --test-dir build --output-on-failure
   precondition. Kokkos 5.3 carries the zero strides over without complaint, a hardened standard library may not.
   The library itself never converts a diagonal (the only arrays that can be empty) to a strided view.
 - Slices come from `mds::submdspan` at any rank. The rank-2 `Placeholder` is gone.
+- Extents may be partly static: `mds::mdspan<T, mds::extents<size_t,2,mds::dynamic_extent>, L>` for a qubit on axis 0.
+  - Static to dynamic converts implicitly, so such a view goes wherever the all-dynamic aliases are taken (the
+    operator's entry points, the helpers, `assignTo`); dynamic to static is an explicit conversion, with the extent
+    as its precondition.
+  - `submdspan` keeps the static extent of every axis it retains, on any axis. So the restriction to leading axes in
+    C++QED's developer guide (§10, written for the library's own views; cppqed#65) is not needed with `mdspan`.
+  - **The library makes no use of static extents, and the kernels are not expected to gain from them.** The length of
+    a diagonal is the dimension minus its offset, and offsets are run-time keys, so an operator is dynamic also on a
+    state whose dimensions are all static; and a short axis 0 is unrolled already, through a switch per diagonal.
+    What a static extent saves is 8 bytes of a view (16 instead of 24 for a strided view of rank 1); no measurement
+    says whether that matters. Don't add static-aware kernels unasked.
 
 ## Testing conventions
 
@@ -362,13 +380,11 @@ back (#18) are done (2026-11-07).
    the multiplication in real arithmetic, the short axis 0, the row shape for long operands and
    strided views, the placement scan, the power-of-two investigation and the out-of-cache
    re-measurement are done.)
-2. `std::mdspan`: decided (András, 2026-11-07, #14; C++QED side cppqed#74). The paper describes the
-   current `MultiArray`/`MultiArrayView` architecture, and `std::mdspan` is a prospect for its outlook.
-   C++QED's epic (cppqed#20, #75–#78) stays open as a prospect, unscheduled.
-   The prototype (#19) is drafted on this branch (András asked for it on 2026-12-19): the views are `mdspan`s, the
-   tests and benchmarks are ported, and everything passes locally (GCC 13 and Clang 18, Debug and Release,
-   ASan+UBSan, both ways of consuming the library). **Whether and when it is merged is András's decision; it reverses
-   nothing of #14 by itself.** Open before a merge:
+2. `std::mdspan`: #14 (2026-11-07) had the paper describe the library's own views, with `std::mdspan` as a prospect.
+   **András reversed that on 2026-12-30** (the three decisions at the top of this file), after the draft (#19) had
+   shown what the migration costs: the views are `mdspan`s, the tests and benchmarks are ported, and everything
+   passes (GCC 13 and 14, Clang 18, Debug and Release, ASan+UBSan, both ways of consuming the library).
+   C++QED's epic (cppqed#20, #75–#78) follows from it. Open before the merge:
    - C++QED's side (cppqed#76–#78): `SliceIterator`, `Broadcaster`, `StateVector`, `DensityOperator` and the
      subsystems use `.extents`, `.strides`, `.offset`, `.dataView` and `operator()`. Nothing there is ported, so
      its pin must stay on `main`.
@@ -385,8 +401,10 @@ back (#18) are done (2026-11-07).
      the Zen 2 virtual machine's toolchain `-std=c++26` defines `__cpp_lib_mdspan` as 202406L and
      `__cpp_lib_submdspan` as 202603L (András, 2026-12-19). Configure with `-DCMAKE_CXX_STANDARD=26`: the configure
      step says which mdspan the build gets, and a test asserts that the header took the same, so a suite that
-     passes there has compiled that branch. Not built there yet. CI has no such compiler (GCC 14, Clang 18 on
-     libstdc++ 14); with Clang 18 here the C++26 build passes on the Kokkos branch.
+     passes there has compiled that branch. Built there on 2026-12-19 at 5dbbc6a: the configure step reported the
+     standard library's mdspan, and the whole suite compiled and linked. **Its run has not been seen:** the shell
+     lacked the toolchain's library path, and no result came back after that. CI has no such compiler (GCC 14 and
+     Clang 18, on libstdc++ 13 or 14); with Clang 18 here the C++26 build passes on the Kokkos branch.
      libstdc++ 16.2's `<mdspan>`, read against what the library and the tests use: the padded layouts that
      `submdspan` gives for a `layout_left` view convert implicitly to `layout_stride`; `at()` is there from C++26;
      `v[i,j]` asserts per axis under `_GLIBCXX_ASSERTIONS` only; and the slice with a stride is `extent_slice` or
@@ -413,7 +431,11 @@ back (#18) are done (2026-11-07).
      order on `D_n30_axis2`, 1.55 with a star, so don't read the branch's case D against term CSR from this session.
      A session on the laptop before it (three processes, resolving about 10%; not in the repository) pointed the
      same way. Name the machine with any of these figures; the reference machine hasn't measured the branch.
-   - The paper describes the library's own views (#14). A merge changes what it has to say about them.
+   - The paper's text still describes the library's own views: the subsection on arrays and views, the sentence
+     that a view knows the size of the array it lies in (the two loop shapes), and the outlook's paragraph on
+     `std::mdspan`. Its performance section needs sessions of the merged revision on both machines, and the
+     reference machine is switched off.
+   - A release: the API breaks, so 0.7.0, with C++QED's `FIND_PACKAGE_ARGS` to follow when it is ported.
    **Do not start another migration step (C++QED's side, GPUs) unasked.**
    GPUs: a prospect too (András, 2026-11-08, #29; the paper's outlook). It would need application over a
    batch of slices in one call (also the CPU's "blocked" gain) and device storage and kernels (Kokkos, or
