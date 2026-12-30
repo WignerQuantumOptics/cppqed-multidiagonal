@@ -218,6 +218,21 @@ TEST_CASE("hermitianConjugateSelf and twoTimesRealPartOfSelf take a contiguous b
 }
 
 
+TEST_CASE("hermitianConjugateSelf and twoTimesRealPartOfSelf take a view with static extents", "[complex][mdspan]")
+{
+  // the density operator of a qubit as a view whose type has its dimensions
+  MultiArray<dcomp,2> m{{2,2}, multiarray::zeroInit<dcomp>};
+  m[0,0]=1.+2i; m[1,1]=-3i; m[0,1]=1.+1i; m[1,0]=2i;
+  const auto before = copy(m);
+  const mds::mdspan<dcomp, mds::extents<size_t,2,2>, mds::layout_left> rho{m.view()};
+
+  hermitianConjugateSelf(rho);
+  for (size_t i=0;i<2;++i) for (size_t j=0;j<2;++j) CHECK(m[i,j] == conj(before[j,i]));
+  twoTimesRealPartOfSelf(rho);
+  for (size_t i=0;i<2;++i) for (size_t j=0;j<2;++j) CHECK(m[i,j] == conj(before[j,i])+before[i,j]);
+}
+
+
 TEST_CASE("JSON round trip for dcomp and complex arrays — finding F7 if this file fails to COMPILE", "[complex][json]")
 {
   dcomp c{1.5,-2.5};

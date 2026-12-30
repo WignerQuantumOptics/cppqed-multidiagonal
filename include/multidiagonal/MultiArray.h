@@ -103,6 +103,12 @@ inline auto& incrementMultiIndex(Extents<0>& idx, Extents<0>) {return idx;}
  *
  * A view does not know the storage it was taken from: there is no offset, and no span of the whole array.
  *
+ * The extents of this alias are all dynamic. An `mdspan` may also carry the extent of an axis in its type, e.g.
+ * `mds::mdspan<T, mds::extents<size_t,2,mds::dynamic_extent>, mds::layout_stride>` for a qubit on axis 0. Such a view
+ * converts implicitly to this one (the other direction takes an explicit conversion), so it goes wherever a view of
+ * its rank is taken, and `mds::submdspan` keeps the static extents of the axes it retains. The library does not use
+ * the static extents: the loops of application are the same for such a view.
+ *
  * @note `v[i,j]` is not bounds-checked by the library: its indices must be in range, and what happens otherwise is up to
  * the `mdspan` implementation (a hardened standard library traps). An owning `MultiArray` checks in Debug builds.
  *
@@ -338,11 +344,12 @@ public:
   /// @brief Named copy: constructs a new owning array with a deep copy of @p ma's data.
   friend MultiArray copy(const MultiArray& ma) {return MultiArray{ma.extents_, [&] (size_t) {return ma.data_;}};}
 
-  /// @brief Element-by-element assignment from a view of compatible element type, of any strided layout.
+  /// @brief Element-by-element assignment from a view of this rank and of compatible element type, of any strided
+  /// layout, with extents that may be partly static.
   /// @note Not `operator=` — this is an expensive operation.
   /// @note `assignTo` copies the *source* into `*this` (the name is counterintuitive).
-  template <typename TT, typename L>
-  void assignTo(mds::mdspan<TT, mds::dextents<size_t,RANK>, L> macv)
+  template <typename TT, typename E, typename L> requires ( E::rank()==RANK )
+  void assignTo(mds::mdspan<TT,E,L> macv)
   {
 #ifndef   NDEBUG
     if (data_.data()==macv.data_handle())

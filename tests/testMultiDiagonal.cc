@@ -679,6 +679,52 @@ TEST_CASE("applyToSlice takes one diagonal at a time for slices of up to 512 amp
 }
 
 
+TEST_CASE("application to views with partly static extents is application to dynamic views", "[multidiagonal][mdspan]")
+{
+  // Jaynes–Cummings with the qubit on axis 0: the state's views carry the 2 in their type. The operator takes them by
+  // their conversion to dynamic views, so every entry point gives bitwise what it gives for the owner's own views.
+  constexpr auto dyn = mds::dynamic_extent;
+  const size_t N=7;
+  auto jc = hermitianConjugateOf(sigmaMinus())%destroy(N) + sigmaMinus()%hermitianConjugateOf(destroy(N)) + complexTridiag(2,0.3)%complexTridiag(N,-1.2);
+
+  MultiArray<dcomp,2> psi{{2,N}}, viaDynamic{{2,N}}, viaStatic{{2,N}};
+  for (size_t k=0; k<psi.size(); ++k) psi.dataStorage()[k]=dcomp(std::cos(0.7*double(k)), std::sin(1.3*double(k)));
+  const mds::mdspan<const dcomp, mds::extents<size_t,2,dyn>, mds::layout_left> psiStatic{psi.constView()};
+  const mds::mdspan<dcomp, mds::extents<size_t,2,dyn>, mds::layout_left> outStatic{viaStatic.view()};
+
+  enum class Call {viaOperator, toSlice, byDiagonals, byRows};
+  for (Call call : {Call::viaOperator, Call::toSlice, Call::byDiagonals, Call::byRows}) {
+    CAPTURE(int(call));
+    for (dcomp& v : viaDynamic.dataStorage()) v=dcomp(1e3,-2.);
+    for (dcomp& v : viaStatic.dataStorage()) v=dcomp(1e3,-2.);
+    switch (call) {
+      case Call::viaOperator: jc(0.,psi,viaDynamic); jc(0.,psiStatic,outStatic); break;
+      case Call::toSlice:     jc.applyToSlice(psi,viaDynamic,1uz<<20); jc.applyToSlice(psiStatic,outStatic,1uz<<20); break;
+      case Call::byDiagonals: jc.applyByDiagonals(psi,viaDynamic); jc.applyByDiagonals(psiStatic,outStatic); break;
+      case Call::byRows:      jc.applyByRows(psi,viaDynamic); jc.applyByRows(psiStatic,outStatic); break;
+    }
+    CHECK(viaStatic.dataStorage() == viaDynamic.dataStorage());
+  }
+
+  // a term on the mode, applied to the slices at each qubit index; and one on the qubit, whose slices have the static extent
+  auto a = destroy(N); auto sx = sigmaMinus()+hermitianConjugateOf(sigmaMinus());
+  for (dcomp& v : viaDynamic.dataStorage()) v=0.;
+  for (dcomp& v : viaStatic.dataStorage()) v=0.;
+  for (size_t q=0; q<2; ++q) {
+    a(0., mds::submdspan(psi.constView(),q,mds::full_extent), mds::submdspan(viaDynamic.view(),q,mds::full_extent));
+    a(0., mds::submdspan(psiStatic,q,mds::full_extent), mds::submdspan(outStatic,q,mds::full_extent));
+  }
+  for (size_t n=0; n<N; ++n) {
+    auto in = mds::submdspan(psiStatic,mds::full_extent,n); auto out = mds::submdspan(outStatic,mds::full_extent,n);
+    STATIC_REQUIRE(decltype(in)::static_extent(0)==2);
+    sx(0., mds::submdspan(psi.constView(),mds::full_extent,n), mds::submdspan(viaDynamic.view(),mds::full_extent,n));
+    sx(0., in, out);
+  }
+  CHECK(viaStatic.dataStorage() == viaDynamic.dataStorage());
+  CHECK(approxEqual(vectorize(viaStatic), ((kron(denseDestroy(N),CMatrix::Identity(2,2)) + kron(CMatrix::Identity(N,N),(denseSigmaMinus()+denseSigmaMinus().adjoint()).eval()))*vectorize(psi)).eval()));
+}
+
+
 // ── serialization ────────────────────────────────────────────────────────────
 
 TEST_CASE("JSON serialization of MultiDiagonal — finding F2", "[multidiagonal][json]")

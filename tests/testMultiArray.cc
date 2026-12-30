@@ -193,6 +193,62 @@ TEST_CASE("submdspan slices at any rank, and slices of slices", "[multiarray][sl
 }
 
 
+TEST_CASE("views with partly static extents go where views of their rank do, and slices keep them", "[multiarray][mdspan]")
+{
+  constexpr auto dyn = mds::dynamic_extent;
+  using Mixed = mds::mdspan<double, mds::extents<size_t,2,dyn,3>, mds::layout_left>;   // e.g. a qubit, a mode, three levels
+
+  // static -> dynamic is implicit, dynamic -> static explicit (the extent is then a precondition)
+  STATIC_REQUIRE( std::is_convertible_v<Mixed, MultiArrayView<double,3>>);
+  STATIC_REQUIRE( std::is_convertible_v<Mixed, MultiArrayConstView<double,3>>);
+  STATIC_REQUIRE(!std::is_convertible_v<MultiArrayContiguousView<double,3>, Mixed>);
+  STATIC_REQUIRE( std::is_constructible_v<Mixed, MultiArrayContiguousView<double,3>>);
+  STATIC_REQUIRE(Mixed::static_extent(0)==2); STATIC_REQUIRE(Mixed::static_extent(1)==dyn); STATIC_REQUIRE(Mixed::static_extent(2)==3);
+
+  auto m = iota<3>({2,5,3});
+  const Mixed v{m.view()};
+
+  // the helpers that are generic in the extents
+  CHECK((extentsOf(v) == Extents<3>{2,5,3}));
+  CHECK((stridesOf(v) == Extents<3>{1,2,10}));
+  CHECK(isEqual(v, m.view()));
+  CHECK(isEqual(m.constView(), v));
+  STATIC_REQUIRE(passByValue_v<Mixed>);
+
+  // a slice keeps the static extent of every axis it retains, wherever that axis is
+  auto axis0 = mds::submdspan(v, mds::full_extent, 4, 1);
+  auto axis1 = mds::submdspan(v, 1, mds::full_extent, 2);
+  auto axis2 = mds::submdspan(v, 0, 3, mds::full_extent);
+  auto axes02 = mds::submdspan(v, mds::full_extent, 3, mds::full_extent);
+  auto axes01 = mds::submdspan(v, mds::full_extent, mds::full_extent, 2);
+  STATIC_REQUIRE(decltype(axis0)::static_extent(0)==2);
+  STATIC_REQUIRE(decltype(axis1)::static_extent(0)==dyn);
+  STATIC_REQUIRE(decltype(axis2)::static_extent(0)==3);
+  STATIC_REQUIRE(decltype(axes02)::static_extent(0)==2); STATIC_REQUIRE(decltype(axes02)::static_extent(1)==3);
+  STATIC_REQUIRE(decltype(axes01)::static_extent(0)==2); STATIC_REQUIRE(decltype(axes01)::static_extent(1)==dyn);
+  for (size_t i=0; i<2; ++i) for (size_t k=0; k<3; ++k) CHECK(axes02[i,k] == m[i,3,k]);
+  for (size_t j=0; j<5; ++j) CHECK(axis1[j] == m[1,j,2]);
+
+  // such slices go to functions of dynamic views, and to assignTo
+  CHECK(sumOverView(axes01) == [&] {double res=0; for (size_t i=0; i<2; ++i) for (size_t j=0; j<5; ++j) res+=m[i,j,2]; return res;} ());
+  MultiArray<double,2> d{{2,3}};
+  d.assignTo(axes02);
+  CHECK(isEqual(d.view(), axes02));
+  MultiArray<double,3> whole{{2,5,3}};
+  whole.assignTo(v);
+  CHECK(whole.dataStorage() == m.dataStorage());
+
+  // a function that asks for the static extent takes the static slice as it is, a dynamic one by explicit conversion
+  const auto sumOfTwo = [] (mds::mdspan<const double, mds::extents<size_t,2>, mds::layout_stride> x) {return x[0]+x[1];};
+  CHECK(sumOfTwo(axis0) == m[0,4,1]+m[1,4,1]);
+  MultiArrayConstView<double,1> dynamicSlice = mds::submdspan(m.view(), mds::full_extent, 4, 1);
+  CHECK(sumOfTwo(mds::mdspan<const double, mds::extents<size_t,2>, mds::layout_stride>{dynamicSlice}) == sumOfTwo(axis0));
+
+  // what a static extent saves: it is not stored in the view
+  STATIC_REQUIRE(sizeof(mds::mdspan<double, mds::extents<size_t,2>, mds::layout_stride>) < sizeof(MultiArrayView<double,1>));
+}
+
+
 TEST_CASE("stridedView: a view with given strides from a given first element", "[multiarray][mdspan]")
 {
   std::vector<double> buffer(40); std::iota(buffer.begin(),buffer.end(),0.);

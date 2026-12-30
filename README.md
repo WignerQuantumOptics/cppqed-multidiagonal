@@ -70,6 +70,7 @@ Application accumulates into its last argument and applies no factor $1/i$ (C++Q
 
 - `MultiArrayView<T,RANK>` is `mds::mdspan<T, mds::dextents<size_t,RANK>, mds::layout_stride>`, the parameter type of application. An owning array converts to it, and so does any strided `mdspan` of the same rank.
 - `ma.view()` is the contiguous (`layout_left`) view of an owning array, and `mds::submdspan` takes slices.
+- An `mdspan` can carry the dimension of an axis in its type, e.g. `mds::extents<size_t,2,mds::dynamic_extent>` for a qubit on axis 0. Such views are taken wherever views of their rank are, and slices keep the static extents of the axes they retain. The library does not use them: application runs the same loops.
 
 An operator on one subsystem thus applies to the slices of a larger state, as C++QED does it. With the objects of the example above, the mode's $a$ on the slice of `psi` at qubit index 0:
 
